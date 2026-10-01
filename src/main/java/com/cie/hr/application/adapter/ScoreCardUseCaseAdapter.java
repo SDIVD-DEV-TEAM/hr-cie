@@ -33,6 +33,7 @@ import com.cie.hr.domain.entity.Profile;
 import com.cie.hr.domain.entity.ScorecardDomain;
 import com.cie.hr.domain.entity.Status;
 import com.cie.hr.domain.port.CampaignRepositoryPort;
+import com.cie.hr.domain.port.DelegationRepositoryPort;
 import com.cie.hr.domain.port.DerogationRepositoryPort;
 import com.cie.hr.domain.port.EmployeeRepositoryPort;
 import com.cie.hr.domain.port.JobRepositoryPort;
@@ -83,6 +84,8 @@ public class ScoreCardUseCaseAdapter implements ScorecardUseCases {
 
     private final ScoreNoteDistributionRepositoryPort scoreNoteDistributionRepositoryPort;
 
+    private final DelegationRepositoryPort delegationRepositoryPort;
+
     private final DerogationRepositoryPort derogationRepositoryPort;
 
     private final ScorecardUtils scorecardUtils;
@@ -99,7 +102,9 @@ public class ScoreCardUseCaseAdapter implements ScorecardUseCases {
                                    JobRepositoryPort jobRepositoryPort,
                                    NoteDistributionRepositoryPort noteDistributionRepositoryPort,
                                    ScoreNoteDistributionRepositoryPort scoreNoteDistributionRepositoryPort,
-                                   DerogationRepositoryPort derogationRepositoryPort, ScorecardUtils scorecardUtils) {
+                                   DerogationRepositoryPort derogationRepositoryPort,
+                                   DelegationRepositoryPort delegationRepositoryPort,
+                                   ScorecardUtils scorecardUtils) {
         this.scoreCardRepositoryPort = scoreCardRepositoryPort;
         this.statusRepositoryPort = statusRepositoryPort;
         this.employeeRepository = employeeRepository;
@@ -112,6 +117,7 @@ public class ScoreCardUseCaseAdapter implements ScorecardUseCases {
         this.noteDistributionRepositoryPort = noteDistributionRepositoryPort;
         this.scoreNoteDistributionRepositoryPort = scoreNoteDistributionRepositoryPort;
         this.derogationRepositoryPort = derogationRepositoryPort;
+        this.delegationRepositoryPort = delegationRepositoryPort;
         this.scorecardUtils = scorecardUtils;
     }
 
@@ -215,6 +221,42 @@ public class ScoreCardUseCaseAdapter implements ScorecardUseCases {
         EmployeeDomain employeeManager = managerJob.get().getEmployeeId();
         if (!employeeManager.id().equals(findEmployee.get().id())) {
             throw new ApplicationException("Cette fiche de notation semble ne pas être la vôtre");
+        }
+
+        // L'appelant doit avoir un titre A NOTER CETTE FICHE-LA.
+        //
+        // Le contrôle ci-dessus empêche seulement de se faire passer pour un
+        // autre : il vérifie que le managerId envoyé est bien celui de la
+        // session. Il n'empêche pas de se servir soi-même. Sans ce qui suit,
+        // tout employé dont le grade est suffisant pouvait reprendre une fiche
+        // qui ne lui revenait pas — `scorecard.setManager(...)` plus bas
+        // l'inscrivant alors comme évaluateur à la place du désigné.
+        //
+        // Trois titres sont reconnus, et aucun autre :
+        //   - être l'évaluateur désigné de la fiche ;
+        //   - avoir reçu une délégation non supprimée pour cet évalué ;
+        //   - être le dérogataire en cours, déjà chargé plus haut et dont la
+        //     date d'expiration a été vérifiée.
+        UUID callerId = findEmployee.get().id();
+        UUID assessedId = findScorecard.get().assessed().id();
+
+        boolean isDesignatedManager = findScorecard.get().manager() != null
+                && findScorecard.get().manager().id().equals(callerId);
+
+        boolean isDelegate = delegationRepositoryPort
+                .findByEmployeeIdAndCampaignId(assessedId, campaign.getId())
+                .filter(delegation -> !Boolean.TRUE.equals(delegation.getDeleted()))
+                .map(delegation -> delegation.getReceiver() != null
+                        && delegation.getReceiver().id().equals(callerId))
+                .orElse(false);
+
+        boolean isDerogate = currentDerogation != null
+                && currentDerogation.getManager() != null
+                && currentDerogation.getManager().id().equals(callerId);
+
+        if (!isDesignatedManager && !isDelegate && !isDerogate) {
+            throw new ApplicationException(
+                    "Vous n'êtes pas l'évaluateur de cette fiche de notation");
         }
 
         // Check if scorecard can be updated
