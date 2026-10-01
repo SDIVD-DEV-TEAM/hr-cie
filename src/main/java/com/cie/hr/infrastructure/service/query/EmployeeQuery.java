@@ -327,17 +327,60 @@ public class EmployeeQuery {
         return codes;
     }
 
+    /**
+     * Les fiches que cet employe doit noter, pour une campagne.
+     *
+     * La liste etait auparavant deduite de l'arbre des POSTES : on prenait les
+     * postes dont le parent etait celui de l'employe. Deux defauts, mesures sur
+     * la campagne en cours :
+     *
+     *   - un poste enfant VACANT coupe la chaine, et les employes situes en
+     *     dessous n'etaient jamais atteints ;
+     *   - l'arbre des postes n'a jamais ete aligne sur `scorecards.manager_id`,
+     *     si bien que 41 fiches sur 50 designaient un evaluateur different de
+     *     celui que l'ecran affichait.
+     *
+     * Resultat : 8 evaluateurs sur 10 ne voyaient aucune fiche, dont le
+     * Directeur General, a qui 9 fiches etaient pourtant attribuees.
+     *
+     * On lit donc directement `manager_id`, qui porte la reponse et que le
+     * serveur recalcule lui-meme chaque nuit. Les fiches DELEGUEES sont
+     * ajoutees par-dessus, comme avant ; les DEROGATIONS restent traitees en
+     * amont, dans getEvaluationScorecards.
+     */
     private List<EmployeeListVm> getEmployeeListVms(UUID campaignId, UUID employeeId, UUID currentUserId) {
-        List<JobEntity> jobEntities = getJobEntitiesList(campaignId, employeeId);
-        LOGGER.info("Job entities size: {}", jobEntities.size());
-        if (jobEntities.isEmpty()) {
+        List<UUID> assessedIds = new ArrayList<>();
+
+        scorecardJpaRepository
+                .findAllByDeletedFalseAndManagerIdAndCampaignId(employeeId, campaignId)
+                .forEach(scorecard -> {
+                    if (scorecard.getAssessed() != null) {
+                        assessedIds.add(scorecard.getAssessed().getId());
+                    }
+                });
+
+        // Fiches confiees par delegation. Le doublon est possible quand une
+        // delegation porte sur une fiche deja designee : on ne l'ajoute qu'une
+        // fois, sans quoi elle s'afficherait deux fois a l'ecran.
+        getUUIDToRemoveList(campaignId, employeeId).forEach(delegatedId -> {
+            if (!assessedIds.contains(delegatedId)) {
+                assessedIds.add(delegatedId);
+            }
+        });
+
+        LOGGER.info("Scorecards to evaluate: {}", assessedIds.size());
+        if (assessedIds.isEmpty()) {
             return new ArrayList<>();
         }
-        return jobEntities.stream().map(job -> {
-            if (job.getEmployee() == null) {
+
+        return assessedIds.stream().map(assessedId -> {
+            JobEntity job = jobJpaRepository
+                    .findFirstByEmployeeIdAndDeletedFalseOrderByCreatedDesc(assessedId)
+                    .orElse(null);
+            if (job == null) {
                 return null;
             }
-            Optional<ScorecardEntity> scorecard = getScorecard(campaignId, job.getEmployee().getId());
+            Optional<ScorecardEntity> scorecard = getScorecard(campaignId, assessedId);
             return scorecard.map(value -> getEmployee(value, job, currentUserId)).orElse(null);
         }).filter(Objects::nonNull).toList();
     }
@@ -553,92 +596,92 @@ public class EmployeeQuery {
         }
     }
 
+    /**
+     * Les collaborateurs de l'utilisateur connecte, pour une campagne.
+     *
+     * Cette methode comportait deux chemins, et les deux etaient faux.
+     *
+     * Quand le poste de l'appelant n'avait PAS de parent, elle renvoyait toute
+     * la campagne. Dix postes occupes sont dans ce cas en base, dont celui du
+     * Directeur General : ces dix personnes recevaient les 50 fiches.
+     *
+     * Quand il en avait un, elle descendait l'arbre des POSTES — qui n'est pas
+     * aligne sur les evaluateurs reellement designes — et tentait un second
+     * niveau en passant un identifiant d'EMPLOYE la ou un identifiant de POSTE
+     * etait attendu, ce qui ne pouvait rien ramener.
+     *
+     * Les deux chemins construisaient en plus le meme objet avec l'organisation
+     * et son type INVERSES l'un par rapport a l'autre : selon la branche, la
+     * colonne « direction » affichait le pole, et inversement.
+     *
+     * Un seul chemin desormais, et une seule source : les fiches dont
+     * l'appelant est l'evaluateur designe. Celles qu'il a deleguees y figurent
+     * toujours, marquees comme telles — c'est son equipe, qu'il la note
+     * lui-meme ou non.
+     */
     public Optional<List<EmployeeListVm>> collaboratorsEvaluationScorecards(UUID campaignId) {
         var currentUser = customAuthenticationManager.getCurrentUser();
         if (currentUser == null || currentUser.isEmpty()) {
             throw new InfrastructureException("Cet utilisateur n'existe pas");
-        } else {
-            var findEmployee = employeeJpaRepository.findByEmailAndDeletedFalse(currentUser);
-            if (findEmployee.isPresent()) {
-                var findCampaign = campaignJpaRepository.findById(campaignId);
-                if (findCampaign.isPresent()) {
-
-                    List<DelegationEntity> delegationToRemoveList = delegationJpaRepository.findByCampaignIdAndGiverIdAndDeletedFalse(findCampaign.get().getId(), findEmployee.get().getId());
-                    List<UUID> toRemoveList = delegationToRemoveList.stream().map(e -> e.getEmployee().getId()).toList();
-                    Optional<JobEntity> employeeJob = jobJpaRepository.findFirstByEmployeeIdAndDeletedFalseOrderByCreatedDesc(findEmployee.get().getId());
-                    if (employeeJob.isPresent()) {
-                        List<EmployeeListVm> employeeListVms;
-                        if (employeeJob.get().getParent() == null) {
-                            List<ScorecardEntity> employeeScorecardList = scorecardJpaRepository.findByDeletedFalseAndCampaignId(campaignId);
-                            employeeListVms = employeeScorecardList.stream().map(e -> new EmployeeListVm(
-                                    e.getId(),
-                                    e.getAssessed().getLastname(),
-                                    e.getAssessed().getFirstname(),
-                                    e.getAssessed().getEmployeeNumber(),
-                                    e.getAssessed().getId(),
-                                    e.getAssessed().getEmail(),
-                                    e.getJob() == null ? null : e.getJob().getTitle(),
-                                    e.getStatus().getId(),
-                                    e.getStatus().getName(),
-                                    e.getExpertTemplate() == null,
-                                    e.getEvaluated_at(),
-                                    e.getJob() == null ? null : e.getJob().getOrganization(),
-                                    e.getJob() == null ? null : e.getJob().getOrganization_type(),
-                                    e.getJob() == null ? null : e.getJob().getGrade(),
-                                    toRemoveList.contains(e.getAssessed().getId()),
-                                    disputesJpaRepository.findFirstByScorecardId(e.getId()).stream().map(DisputesMapper::toDisputeOnlyVm).collect(Collectors.toList()),
-                                    toRemoveList.contains(e.getAssessed().getId()) ? findEmployee.get().getId() : null,
-                                    e.getExpertTemplate() == null ? e.getManagerTemplate().note() : e.getExpertTemplate().note(),
-                                    e.getCampaign().getName()
-                            )).collect(Collectors.toList());
-                        } else {
-                            OrganizationEntity organizationEntity = employeeJob.get().getOrganization();
-                            if (organizationEntity != null) {
-                                List<ScorecardEntity> scorecardEntities;
-                                List<JobEntity> jobEntities;
-                                List<UUID> employeesIds;
-
-                                jobEntities = jobJpaRepository.findByDeletedFalseAndParentIdAndEmployeeIdIsNotNullAndEmployeeIdNot(employeeJob.get().getId(), employeeJob.get().getEmployee().getId());
-                                employeesIds = jobEntities.stream()
-                                        .flatMap(jobEntity -> Stream.concat(
-                                                Stream.of(jobEntity.getEmployee().getId()),
-                                                jobJpaRepository.findByDeletedFalseAndParentIdAndEmployeeIdIsNotNullAndEmployeeIdNot(jobEntity.getEmployee().getId(), jobEntity.getEmployee().getId()).stream()
-                                                        .map(e -> e.getEmployee() == null ? null : e.getEmployee().getId())
-                                        ))
-                                        .collect(Collectors.toList());
-
-                                scorecardEntities = scorecardJpaRepository.findByDeletedFalseAndAssessedIdInAndCampaignId(employeesIds, campaignId);
-                                employeeListVms = scorecardEntities.stream().map(e -> new EmployeeListVm(
-                                        e.getId(),
-                                        e.getAssessed().getLastname(),
-                                        e.getAssessed().getFirstname(),
-                                        e.getAssessed().getEmployeeNumber(),
-                                        e.getAssessed().getId(),
-                                        e.getAssessed().getEmail(),
-                                        e.getJob() == null ? null : e.getJob().getTitle(),
-                                        e.getStatus().getId(),
-                                        e.getStatus().getName(),
-                                        e.getExpertTemplate() == null,
-                                        e.getEvaluated_at(),
-                                        e.getJob() == null ? null : e.getJob().getOrganization_type(),
-                                        e.getJob() == null ? null : e.getJob().getOrganization(),
-                                        e.getJob() == null ? null : e.getJob().getGrade(),
-                                        toRemoveList.contains(e.getAssessed().getId()),
-                                        disputesJpaRepository.findFirstByScorecardId(e.getId()).stream().map(DisputesMapper::toDisputeOnlyVm).collect(Collectors.toList()),
-                                        toRemoveList.contains(e.getAssessed().getId()) ? delegationToRemoveList.stream().filter(x -> x.getEmployee().getId().equals(e.getAssessed().getId())).findFirst().map(elt -> elt.getGiver().getId()).orElse(null) : null,
-                                        e.getExpertTemplate() == null ? e.getManagerTemplate().note() : e.getExpertTemplate().note(),
-                                        e.getCampaign().getName()
-                                )).collect(Collectors.toList());
-                            } else {
-                                employeeListVms = new ArrayList<>();
-                            }
-                        }
-                        return Optional.of(employeeListVms);
-                    }
-                }
-            }
         }
-        return Optional.empty();
+
+        var findEmployee = employeeJpaRepository.findByEmailAndDeletedFalse(currentUser);
+        if (findEmployee.isEmpty()) {
+            return Optional.empty();
+        }
+
+        var findCampaign = campaignJpaRepository.findById(campaignId);
+        if (findCampaign.isEmpty()) {
+            return Optional.empty();
+        }
+
+        UUID callerId = findEmployee.get().getId();
+
+        // Fiches que l'appelant a deleguees a quelqu'un d'autre : elles restent
+        // dans sa liste, signalees par `is_delegate`.
+        List<DelegationEntity> givenDelegations = delegationJpaRepository
+                .findByCampaignIdAndGiverIdAndDeletedFalse(findCampaign.get().getId(), callerId);
+        List<UUID> delegatedAssessedIds = givenDelegations.stream()
+                .map(delegation -> delegation.getEmployee().getId())
+                .toList();
+
+        List<ScorecardEntity> scorecards = scorecardJpaRepository
+                .findAllByDeletedFalseAndManagerIdAndCampaignId(callerId, campaignId);
+
+        LOGGER.info("Collaborators found: {}", scorecards.size());
+
+        List<EmployeeListVm> employeeListVms = scorecards.stream()
+                .filter(scorecard -> scorecard.getAssessed() != null)
+                .map(scorecard -> {
+                    boolean isDelegated = delegatedAssessedIds.contains(scorecard.getAssessed().getId());
+                    return new EmployeeListVm(
+                            scorecard.getId(),
+                            scorecard.getAssessed().getLastname(),
+                            scorecard.getAssessed().getFirstname(),
+                            scorecard.getAssessed().getEmployeeNumber(),
+                            scorecard.getAssessed().getId(),
+                            scorecard.getAssessed().getEmail(),
+                            scorecard.getJob() == null ? null : scorecard.getJob().getTitle(),
+                            scorecard.getStatus().getId(),
+                            scorecard.getStatus().getName(),
+                            scorecard.getExpertTemplate() == null,
+                            scorecard.getEvaluated_at(),
+                            scorecard.getJob() == null ? null : scorecard.getJob().getOrganization(),
+                            scorecard.getJob() == null ? null : scorecard.getJob().getOrganization_type(),
+                            scorecard.getJob() == null ? null : scorecard.getJob().getGrade(),
+                            isDelegated,
+                            disputesJpaRepository.findFirstByScorecardId(scorecard.getId()).stream()
+                                    .map(DisputesMapper::toDisputeOnlyVm).collect(Collectors.toList()),
+                            isDelegated ? callerId : null,
+                            scorecard.getExpertTemplate() == null
+                                    ? scorecard.getManagerTemplate().note()
+                                    : scorecard.getExpertTemplate().note(),
+                            scorecard.getCampaign().getName()
+                    );
+                })
+                .collect(Collectors.toList());
+
+        return Optional.of(employeeListVms);
     }
 
     public DashboardStat dashboardStat(UUID campaignId, String userType) {

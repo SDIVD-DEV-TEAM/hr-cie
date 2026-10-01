@@ -28,6 +28,16 @@ public interface ScorecardJpaRepository extends JpaRepository<ScorecardEntity, U
 
     List<ScorecardEntity> findAllByManagerId(UUID assessedId);
 
+    /**
+     * Les fiches dont cet employe est l'evaluateur DESIGNE, pour une campagne.
+     *
+     * `manager_id` est la seule source fiable de cette information : elle est
+     * recalculee chaque nuit a 9h30 par ScheduledTasks, en remontant l'arbre
+     * des organisations et en sautant les postes vacants. L'arbre des POSTES,
+     * lui, n'a jamais ete aligne dessus.
+     */
+    List<ScorecardEntity> findAllByDeletedFalseAndManagerIdAndCampaignId(UUID managerId, UUID campaignId);
+
     @Query(value = """
             SELECT DISTINCT s.*
             FROM scorecards s
