@@ -13,6 +13,7 @@ import com.cie.hr.common.security.model.CustomUser;
 import com.cie.hr.common.security.utility.JWTTokenProvider;
 import com.cie.hr.domain.entity.EmployeeDomain;
 import com.cie.hr.domain.entity.Job;
+import com.cie.hr.domain.entity.Profile;
 import com.cie.hr.domain.port.EmployeeRepositoryPort;
 import com.cie.hr.domain.port.JobRepositoryPort;
 import com.cie.hr.domain.usecase.EmployeeUseCases;
@@ -39,6 +40,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 
+import static com.cie.hr.common.constant.Constant.DEACTIVATED_AUTHORITY;
 import static com.cie.hr.common.constant.Constant.HTTP_MESSAGE_OK;
 import static com.cie.hr.common.constant.Constant.TOKEN_PREFIX;
 import static org.springframework.http.HttpHeaders.AUTHORIZATION;
@@ -90,15 +92,17 @@ public class AuthenticationController {
                 var loginUser = EmployeeDomain.newBuilder()
                         .email(loginEmployee.email())
                         .password(loginEmployee.password())
-                        .profile(loginEmployee.profile())
+                        .profile(principalProfile(loginEmployee))
                         .isNotLocked(true)
                         .active(loginEmployee.isActive())
                         .build();
                 loginUser.setId(loginEmployee.getId());
                 CustomUser employeePrincipal = new CustomUser(loginUser);
-                boolean isFirstConnexion = loginEmployee.isFirstConnect();
+                boolean deactivated = loginEmployee.isDeleted();
+                // Un compte desactive ne choisit plus de mot de passe : il consulte.
+                boolean isFirstConnexion = !deactivated && loginEmployee.isFirstConnect();
 
-                var job = jobRepositoryPort.findByEmployeeId(loginEmployee.id());
+                var job = deactivated ? Optional.<Job>empty() : jobRepositoryPort.findByEmployeeId(loginEmployee.id());
                 boolean hasEvaluation = false;
                 boolean hasPerformances = false;
                 var employeeJobTitle = "";
@@ -114,6 +118,9 @@ public class AuthenticationController {
                     }
                     employeeJobTitle = employeeJob.getGrade().getName();
                 }
+                if (deactivated) {
+                    employeeJobTitle = "Compte désactivé";
+                }
                 LoginEmployee employeeVm;
                 if (!isFirstConnexion) {
                     employeeVm = LoginEmployee.builder()
@@ -126,6 +133,7 @@ public class AuthenticationController {
                             .hasEvaluation(hasEvaluation)
                             .hasPerformances(hasPerformances)
                             .jobTitle(employeeJobTitle)
+                            .deactivated(deactivated)
                             .build();
                 } else {
                     employeeVm = LoginEmployee.builder()
@@ -138,6 +146,7 @@ public class AuthenticationController {
                             .hasEvaluation(hasEvaluation)
                             .hasPerformances(hasPerformances)
                             .jobTitle(employeeJobTitle)
+                            .deactivated(deactivated)
                             .build();
                 }
 
@@ -173,6 +182,14 @@ public class AuthenticationController {
         });
     }
 
+    /** Le droit porte par le jeton : le profil, ou la consultation seule si le compte est desactive. */
+    private static Profile principalProfile(EmployeeDomain employee) {
+        if (employee.isDeleted()) {
+            return Profile.newBuilder().name(DEACTIVATED_AUTHORITY).code(DEACTIVATED_AUTHORITY).build();
+        }
+        return employee.profile();
+    }
+
     @GetMapping("/refresh-token")
     @Operation(description = "Retrieve new refresh token")
     public void refreshToken(HttpServletRequest request, HttpServletResponse response) throws IOException, InfrastructureException {
@@ -188,7 +205,9 @@ public class AuthenticationController {
             String refresh_token = authorizationHeader.substring(TOKEN_PREFIX.length());
             String username = jwtTokenProvider.getSubject(refresh_token);
             if (jwtTokenProvider.isTokenValid(username, refresh_token)) {
-                Optional<EmployeeDomain> user = employeeRepository.findByEmail(username);
+                // Le compte desactive garde sa session de consultation.
+                Optional<EmployeeDomain> user = employeeRepository.findByEmail(username)
+                        .or(() -> employeeRepository.findDeactivatedByEmail(username));
                 if (user.isEmpty()) {
                     Map<String, String> error = new HashMap<>();
                     response.setStatus(HttpStatus.FORBIDDEN.value());
@@ -200,7 +219,7 @@ public class AuthenticationController {
                     var loginUser = EmployeeDomain.newBuilder()
                             .email(loginEmployee.email())
                             .password(loginEmployee.password())
-                            .profile(loginEmployee.profile())
+                            .profile(principalProfile(loginEmployee))
                             .isNotLocked(true)
                             .active(loginEmployee.isActive())
                             .build();

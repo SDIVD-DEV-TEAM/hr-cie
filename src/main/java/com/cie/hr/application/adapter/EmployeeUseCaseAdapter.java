@@ -8,12 +8,14 @@ import com.cie.hr.common.event.publish.OnResetPasswordRequestMessagePublisher;
 import com.cie.hr.common.exception.ApplicationException;
 import com.cie.hr.common.security.port.CustomAuthenticationManager;
 import com.cie.hr.common.security.service.LoginAttemptService;
+import com.cie.hr.common.security.service.PasswordResetRequestLimiter;
 import com.cie.hr.common.utils.CheckRHEmployee;
 import com.cie.hr.common.utils.PasswordValidator;
 import com.cie.hr.common.utils.ScorecardUtils;
 import com.cie.hr.domain.entity.*;
 import com.cie.hr.domain.port.*;
 import com.cie.hr.domain.usecase.EmployeeUseCases;
+import com.cie.hr.domain.usecase.JobUseCases;
 import com.cie.hr.domain.valueobject.EmployeeId;
 import com.fasterxml.uuid.Generators;
 import jakarta.mail.MessagingException;
@@ -23,6 +25,7 @@ import org.springframework.stereotype.Component;
 
 import java.io.IOException;
 import java.io.UnsupportedEncodingException;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.List;
@@ -71,6 +74,12 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
 
     private final LoginAttemptService loginAttemptService;
 
+    private final PasswordResetRequestLimiter passwordResetRequestLimiter;
+
+    private final JobUseCases jobUseCases;
+
+    private final EmployeeDeparturePort employeeDeparturePort;
+
     public EmployeeUseCaseAdapter(EmployeeRepositoryPort employeeRepository, DelegationRepositoryPort delegationRepositoryPort,
                                   ProfileRepositoryPort profileRepositoryPort, JobRepositoryPort jobRepositoryPort,
                                   CustomAuthenticationManager authenticatePort, DerogationRepositoryPort derogationRepositoryPort,
@@ -78,7 +87,10 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
                                   StatusRepositoryPort statusRepositoryPort, CheckRHEmployee checkRHEmployee,
                                   OnResetPasswordRequestMessagePublisher onResetPasswordRequestMessagePublisher,
                                   CreateEmployeeRequestMessagePublisher createEmployeeRequestMessagePublisher,
-                                  ScorecardUtils scorecardUtils, LoginAttemptService loginAttemptService) {
+                                  ScorecardUtils scorecardUtils, LoginAttemptService loginAttemptService,
+                                  PasswordResetRequestLimiter passwordResetRequestLimiter,
+                                  JobUseCases jobUseCases,
+                                  EmployeeDeparturePort employeeDeparturePort) {
         this.employeeRepository = employeeRepository;
         this.delegationRepositoryPort = delegationRepositoryPort;
         this.profileRepositoryPort = profileRepositoryPort;
@@ -93,6 +105,9 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
         this.createEmployeeRequestMessagePublisher = createEmployeeRequestMessagePublisher;
         this.scorecardUtils = scorecardUtils;
         this.loginAttemptService = loginAttemptService;
+        this.passwordResetRequestLimiter = passwordResetRequestLimiter;
+        this.jobUseCases = jobUseCases;
+        this.employeeDeparturePort = employeeDeparturePort;
     }
 
     @Override
@@ -270,15 +285,42 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
 
         Integer accessLevel = command.accessLevel() == null ? null : Integer.valueOf(command.accessLevel());
 
-        var employee = EmployeeDomain.newBuilder()
+        // L'employe est RECONSTRUIT a partir de l'existant, et non a partir de
+        // rien.
+        //
+        // Le formulaire ne porte que six champs. L'objet etait pourtant bati
+        // avec ces six-la seulement, les autres prenant les valeurs par defaut
+        // du constructeur — `false` pour les booleens, `null` pour le mot de
+        // passe. Le mappeur recopiant tout ce qui differe de l'entite, chaque
+        // enregistrement desactivait le compte, le verrouillait et EFFACAIT le
+        // mot de passe de l'agent, qui ne pouvait plus se connecter.
+        EmployeeDomain existing = employeeToUpdate.get();
+
+        var employeeBuilder = EmployeeDomain.newBuilder()
+                // Ce que le formulaire modifie.
                 .profile(profile.get())
                 .email(command.email().strip().toLowerCase())
                 .firstname(firstName)
                 .lastname(lastName)
                 .employeeNumber(employeeNumber.toUpperCase())
                 .accessLevel(accessLevel)
-                .build();
-        employee.setId(new EmployeeId(employeeToUpdate.get().id()));
+                // Ce qu'il ne touche pas, et qui doit survivre tel quel.
+                .password(existing.password())
+                .active(existing.isActive())
+                .isNotLocked(existing.isNotLocked())
+                .isFirstConnect(existing.isFirstConnect())
+                .isDeleted(existing.isDeleted())
+                .sendAccountIdEmail(existing.sendAccountIdEmail())
+                .token(existing.token());
+
+        // Ces deux-la ne se chainent pas : leurs methodes ne rendent pas le
+        // constructeur. L'historique des mots de passe part d'une liste VIDE,
+        // que le mappeur recopierait par-dessus celui de l'agent.
+        employeeBuilder.changeExpiredDate(existing.changeExpiredDate());
+        employeeBuilder.passwordStores(existing.passwordStores());
+
+        var employee = employeeBuilder.build();
+        employee.setId(new EmployeeId(existing.id()));
         this.employeeRepository.updateAndSave(employee);
 
         return employee;
@@ -292,18 +334,10 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
 
         Boolean authenticate = this.authenticatePort.authenticate(email, password);
         if (authenticate) {
-            Optional<EmployeeDomain> employee = this.employeeRepository.findByEmail(email);
-
-            if (employee.isEmpty()) {
-                throw new ApplicationException(NO_USER_FOUND_BY_EMAIL + email);
-            }
-
-            var dbEmployeeRepository = this.employeeRepository.findByEmail(email);
-            if (dbEmployeeRepository.isPresent()) {
-                return dbEmployeeRepository.get();
-            } else {
-                throw new ApplicationException(NO_USER_FOUND_BY_EMAIL + email);
-            }
+            // Compte actif d'abord ; a defaut, compte desactive (consultation seule).
+            return this.employeeRepository.findByEmail(email)
+                    .or(() -> this.employeeRepository.findDeactivatedByEmail(email))
+                    .orElseThrow(() -> new ApplicationException(NO_USER_FOUND_BY_EMAIL + email));
         } else {
             LOGGER.info("User is not authenticate");
             return null;
@@ -317,6 +351,14 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
         Optional<EmployeeDomain> employee = this.employeeRepository.findByEmail(email);
         if (employee.isEmpty()) {
             throw new ApplicationException("Cet e-mail n'existe pas");
+        }
+
+        // La premiere connexion envoie aussi un code (choix du mot de passe) :
+        // elle ne compte pas dans la limite du « mot de passe oublie ».
+        if (!employee.get().isFirstConnect() && !passwordResetRequestLimiter.tryConsume(email)) {
+            throw new ApplicationException("Vous avez atteint la limite de "
+                    + PasswordResetRequestLimiter.MAXIMUM_REQUESTS_PER_DAY
+                    + " demandes de code pour aujourd'hui. Réessayez demain ou contactez la DRH.");
         }
 
         var event = new OnResetPasswordEvent(employee.get(), ZonedDateTime.now(ZoneId.of("UTC")));
@@ -352,6 +394,27 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
 
         EmployeeDomain receiver = employeeRepository.findById(command.receiverId()).orElse(null);
 
+        if (receiver == null) {
+            throw new ApplicationException("Le collaborateur relais choisi n'existe pas");
+        }
+
+        if (receiver.id().equals(employee.id())) {
+            throw new ApplicationException("Un agent ne peut pas être désigné pour noter sa propre fiche");
+        }
+
+        if (receiver.id().equals(giverEmployee.id())) {
+            throw new ApplicationException("Vous êtes déjà l'évaluateur de cette fiche");
+        }
+
+        // Le RH delegue au nom de l'evaluateur : le controle ci-dessus ne
+        // suffit pas. Confier la fiche a celui qui la note deja ne changeait
+        // rien, mais enregistrait une delegation fictive.
+        EmployeeDomain currentManager = findScorecard.manager();
+        if (currentManager != null && receiver.id().equals(currentManager.id())) {
+            throw new ApplicationException(receiver.lastname() + " " + receiver.firstname()
+                    + " est déjà l'évaluateur de cette fiche");
+        }
+
         // Find employee job
         Job employeeJob = jobRepositoryPort.findByEmployeeId(command.employeeId()).orElse(null);
 
@@ -366,24 +429,40 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
             throw new ApplicationException("Le destinataire n'a pas de poste");
         }
 
-        if (employeeJob.getGrade().getRank() != 1 && receiverJob.getGrade().getRank() >= employeeJob.getGrade().getRank()) {
-            throw new ApplicationException("Un employé ne peut être noter que par un autre d'un grade supérieur au sien");
+        // Le sommet de la hierarchie, c'est le rang 0 — et non le rang 1, qui
+        // designe les conseillers et experts. La comparaison n'a de sens que si
+        // les deux grades portent effectivement un rang.
+        Integer assessedRank = employeeJob.getGrade() == null ? null : employeeJob.getGrade().getRank();
+        Integer receiverRank = receiverJob.getGrade() == null ? null : receiverJob.getGrade().getRank();
+
+        if (assessedRank == null || receiverRank == null) {
+            throw new ApplicationException("Le grade de l'évalué ou celui du relais n'est pas renseigné");
+        }
+
+        if (assessedRank != 0 && receiverRank >= assessedRank) {
+            throw new ApplicationException("Un agent ne peut être noté que par un autre d'un grade supérieur au sien");
         }
 
         // Find if delegation is another delegation
         var checkDelegation = delegationRepositoryPort.findByEmployeeIdAndCampaignId(employee.id(), campaign.getId());
 
-        if (checkDelegation.isPresent() && !checkDelegation.get().getDeleted()) {
+        if (checkDelegation.isPresent() && !Boolean.TRUE.equals(checkDelegation.get().getDeleted())) {
             throw new ApplicationException("Il n'est pas possible de déléguer une délégation");
         }
 
-        if (!giverEmployee.profile().getCode().equals("RH")) {
-            Job giverJob = jobRepositoryPort.findByEmployeeId(giverEmployee.id()).orElse(null);
-            if (giverJob == null) {
-                throw new ApplicationException("Vous n'avez aucun poste");
-            }
-            if (!employeeJob.getParentId().equals(giverJob.getId())) {
-                throw new ApplicationException("Vous n'êtes pas autorisé à effectuer cette action");
+        // Autorisation : l'evaluateur d'une fiche est celui que la fiche
+        // designe (`scorecards.manager_id`), pas le titulaire du poste parent
+        // dans l'organigramme. Les deux divergent pour la grande majorite des
+        // fiches — l'arbre des postes est incomplet — et s'y fier interdisait
+        // la delegation a presque tout le monde, voire levait une erreur
+        // technique quand le poste n'avait aucun parent.
+        String giverProfile = giverEmployee.profile() == null ? "" : giverEmployee.profile().getCode();
+        boolean isHumanResources = "RH".equals(giverProfile) || "RHU".equals(giverProfile);
+
+        if (!isHumanResources) {
+            EmployeeDomain scorecardManager = findScorecard.manager();
+            if (scorecardManager == null || !scorecardManager.id().equals(giverEmployee.id())) {
+                throw new ApplicationException("Vous n'êtes pas l'évaluateur de cette fiche");
             }
         }
 
@@ -393,6 +472,7 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
                 .employee(employee)
                 .campaign(campaign)
                 .reason(command.reason())
+                .previousManager(findScorecard.manager())
                 .deleted(false).build();
 
         this.delegationRepositoryPort.save(delegation);
@@ -444,21 +524,61 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
             throw new ApplicationException("Cet employée n'a pas de poste");
         }
 
-        // Check employee manager
-        Job employeeManager = jobRepositoryPort.findById(employeeJob.getParentId()).orElse(null);
-        if (employeeManager == null) {
-            throw new ApplicationException("Cet employée n'a pas de manager");
+        // L'evaluateur qui pourra noter au titre de la derogation.
+        //
+        // Il etait deduit de l'arbre des postes : le titulaire du poste parent.
+        // Cet arbre est incomplet — des postes n'ont pas de parent, d'autres un
+        // parent vacant — et `findById(null)` levait alors « The given id must
+        // not be null », traduit a l'ecran par une erreur generique. La source
+        // fiable est la fiche elle-meme : `scorecards.manager_id` designe
+        // l'evaluateur de l'agent pour cette campagne, celui que toutes les
+        // listes utilisent deja. L'arbre ne sert plus que de repli.
+        EmployeeDomain derogationManager = scoreCardRepositoryPort
+                .findByAssessed_IdAndCampaignId(employee.get().id(), checkCampaign.get().getId())
+                .map(ScorecardDomain::manager)
+                .orElse(null);
+
+        if (derogationManager == null && employeeJob.getParentId() != null) {
+            derogationManager = jobRepositoryPort.findById(employeeJob.getParentId())
+                    .map(Job::getEmployeeId)
+                    .orElse(null);
+        }
+
+        if (derogationManager == null) {
+            throw new ApplicationException("Aucun évaluateur n'est désigné pour cet agent : impossible de lui accorder une dérogation");
+        }
+
+        // Une derogation vise une fiche restee sans note. Sur une fiche deja
+        // notee, elle ne servirait a rien : le serveur refuse de modifier une
+        // fiche evaluee ou cloturee. On le dit d'emblee plutot que de laisser
+        // l'evaluateur s'y heurter plus tard.
+        ScorecardDomain derogatedScorecard = scoreCardRepositoryPort
+                .findByAssessed_IdAndCampaignId(employee.get().id(), checkCampaign.get().getId())
+                .orElseThrow(() -> new ApplicationException("Cet agent n'a pas de fiche sur cette campagne"));
+        if (derogatedScorecard.evaluatedAt() != null) {
+            throw new ApplicationException("Cette fiche a deja ete notee : une derogation n'a pas lieu d'etre");
         }
 
         try {
             var derogation = Derogation.builder()
                     .id(Generators.timeBasedEpochGenerator().generate())
                     .employee(employee.get())
-                    .manager(employeeManager.getEmployeeId())
+                    .manager(derogationManager)
                     .campaign(checkCampaign.get())
                     .expiredAt(command.expiredAt())
                     .build();
             derogationRepositoryPort.save(derogation);
+
+            // La derogation ROUVRE la fiche. A la cloture de la campagne, toutes
+            // ses fiches sont closes — y compris celles qu'on n'a jamais notees.
+            // Or le serveur refuse de noter une fiche close : sans cette
+            // reouverture, la derogation accordee restait lettre morte.
+            statusRepositoryPort.findByCode("0").ifPresent(notStarted -> {
+                derogatedScorecard.setStatus(notStarted);
+                derogatedScorecard.setAutomaticClosed(false);
+                scoreCardRepositoryPort.updateAndSave(derogatedScorecard);
+            });
+
             return derogation.getId();
         } catch (Exception ex) {
             LOGGER.error("Error while giving derogation", ex);
@@ -494,32 +614,70 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
         }
 
         Delegation currentDelegation = delegation.get();
-        if (currentDelegation.getDeleted()) {
+        if (Boolean.TRUE.equals(currentDelegation.getDeleted())) {
             throw new ApplicationException("Cette délégation n'existe pas");
         }
 
+        EmployeeDomain delegationGiver = currentDelegation.getGiver();
+        EmployeeDomain delegationReceiver = currentDelegation.getReceiver();
+
+        if (delegationGiver == null) {
+            throw new ApplicationException("Cette délégation n'a pas d'émetteur : elle ne peut pas être levée");
+        }
+
+        if (!"0".equals(status.getCode())) {
+            throw new ApplicationException("La délégation ne peut être levée que sur une fiche non commencée");
+        }
+
+        // L'evaluateur d'origine compte comme donneur : le RH a pu deleguer
+        // en son nom, il doit pouvoir reprendre sa fiche.
+        EmployeeDomain originalManager = currentDelegation.getPreviousManager();
+        boolean isGiver = delegationGiver.id().equals(giverEmployee.id())
+                || (originalManager != null && originalManager.id().equals(giverEmployee.id()));
+        boolean isReceiver = delegationReceiver != null && delegationReceiver.id().equals(giverEmployee.id());
+
+        // Confier une fiche demande un motif ; la reprendre aussi. Sans cela
+        // l'historique ne garde qu'une delegation archivee, sans dire pourquoi
+        // ni par qui elle a ete levee.
+        String removalReason = command.reason() == null ? "" : command.reason().trim();
+        if (removalReason.isEmpty()) {
+            throw new ApplicationException(command.remove()
+                    ? "Veuillez indiquer le motif de l'annulation de la délégation"
+                    : "Veuillez indiquer le motif du rejet de la délégation");
+        }
+
         if (command.remove()) {
-            // Le manager annule la délégation
-            EmployeeDomain delegationGiver = delegation.get().getGiver();
-            EmployeeDomain delegationReceiver = delegation.get().getReceiver();
-            if ((delegationGiver.id().equals(giverEmployee.id()) || delegationReceiver.id().equals(giverEmployee.id())) && status.getCode().equals("0")) {
-                currentDelegation.setDeleted(true);
-                delegationRepositoryPort.updateAndSave(currentDelegation);
-                return true;
-            } else {
+            // L'evaluateur annule la delegation qu'il a accordee.
+            if (!isGiver && !isReceiver) {
                 throw new ApplicationException("Vous n'êtes pas autorisé à effectuer cette action");
             }
         } else {
-            // L'employée refuse la délégation
-            EmployeeDomain delegationReceiver = delegation.get().getReceiver();
-            if (delegationReceiver.id().equals(giverEmployee.id()) && status.getCode().equals("0")) {
-                scorecardDomain.setManager(null);
-                scoreCardRepositoryPort.updateAndSave(scorecardDomain);
-                return delegationRepositoryPort.deleteDelegation(delegation.get().getId());
-            } else {
-                throw new ApplicationException("Vous n'êtes pas autorisé à effectuer cette action");
+            // Le relais refuse la delegation qu'on lui a confiee.
+            if (!isReceiver) {
+                throw new ApplicationException("Seul le collaborateur relais peut rejeter cette délégation");
             }
         }
+
+        // Lever une delegation, qu'elle soit annulee par l'evaluateur ou
+        // rejetee par le relais, doit RENDRE la fiche a son evaluateur
+        // d'origine. L'annulation laissait la fiche au relais, et le rejet
+        // mettait l'evaluateur a `null` : dans les deux cas la fiche ne
+        // revenait jamais, et plus personne ne la voyait dans « Mes
+        // evaluations ». La delegation est desormais archivee plutot que
+        // detruite, pour garder la trace de l'operation.
+        currentDelegation.setDeleted(true);
+        currentDelegation.setRemovalReason(removalReason);
+        currentDelegation.setRemovedBy(giverEmployee);
+        delegationRepositoryPort.updateAndSave(currentDelegation);
+
+        // La fiche revient a son evaluateur d'avant la delegation. Les
+        // delegations plus anciennes ne l'ont pas enregistre : a defaut, le
+        // donneur (qui etait l'evaluateur, sauf quand le RH a delegue).
+        EmployeeDomain previousManager = currentDelegation.getPreviousManager();
+        scorecardDomain.setManager(previousManager != null ? previousManager : delegationGiver);
+        scoreCardRepositoryPort.updateAndSave(scorecardDomain);
+
+        return true;
     }
 
     @Override
@@ -542,6 +700,18 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
             }
             currentDerogation.setDeleted(true);
             derogationRepositoryPort.updateAndSave(currentDerogation);
+
+            // Sans derogation, la fiche d'une campagne terminee redevient close —
+            // a moins qu'elle n'ait ete notee entre-temps, auquel cas elle suit
+            // son cours normal.
+            scoreCardRepositoryPort
+                    .findByAssessed_IdAndCampaignId(command.employeeId(), command.campaignId())
+                    .filter(scorecard -> scorecard.evaluatedAt() == null)
+                    .ifPresent(scorecard -> statusRepositoryPort.findByCode("2").ifPresent(closed -> {
+                        scorecard.setStatus(closed);
+                        scorecard.setAutomaticClosed(true);
+                        scoreCardRepositoryPort.updateAndSave(scorecard);
+                    }));
             return true;
         } catch (ApplicationException ex) {
             throw new ApplicationException(ex.getMessage());
@@ -567,8 +737,14 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
             throw new ApplicationException("Cet employée n'existe pas");
         }
 
-        if (!checkEmployee.get().token().equals(token)) {
+        if (checkEmployee.get().token() == null || !checkEmployee.get().token().equals(token)) {
             throw new ApplicationException("Code de confirmation incorrect");
+        }
+
+        // Le code n'est valable que 2 minutes apres son envoi.
+        LocalDateTime expiresAt = checkEmployee.get().changeExpiredDate();
+        if (expiresAt == null || LocalDateTime.now().isAfter(expiresAt)) {
+            throw new ApplicationException("Ce code a expiré. Demandez un nouveau code.");
         }
 
         EmployeeDomain employeeDomain = checkEmployee.get();
@@ -606,29 +782,57 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
             throw new ApplicationException("Vous n'avez pas le droit pour effectuer cette action");
         }
 
+        if (currentEmployee.get().id().equals(command.id())) {
+            throw new ApplicationException("Vous ne pouvez pas désactiver votre propre compte");
+        }
+
         var employeeToDelete = employeeRepository.findById(command.id());
         if (employeeToDelete.isPresent()) {
             EmployeeDomain employeeDomain = employeeToDelete.get();
+
+            // Depart : son poste est libere, comme un retrait de poste. Ses
+            // collaborateurs passent au responsable suivant.
+            // Le poste est note : il lui sera rendu s'il revient et qu'il est vacant.
+            jobRepositoryPort.findByEmployeeId(employeeDomain.id()).ifPresent(job -> {
+                employeeDeparturePort.record(employeeDomain.id(), job.getId());
+                jobUseCases.assignJobToEmployee(new AssignJobToEmployeeCommand(job.getId(), null));
+            });
+
             employeeDomain.setIsDeleted(true);
             employeeRepository.updateAndSave(employeeDomain);
 
-            // Check if it's active campaign
-            var checkCampaign = campaignRepositoryPort.findFirstByStatusCode("1");
-            var status = statusRepositoryPort.findByCode("1");
-            if (status.isEmpty()) {
-                throw new ApplicationException("Ce statut n'existe pas");
-            }
-
-            if (checkCampaign.isPresent()) {
-                var findScorecard = scoreCardRepositoryPort.findByAssessed_IdAndCampaignId(employeeDomain.id(), checkCampaign.get().getId());
-                if (findScorecard.isPresent()) {
-                    Status scorecardStatus = findScorecard.get().status();
-                    if (!scorecardStatus.getCode().equals("2")) scoreCardRepositoryPort.delete(findScorecard.get());
-                }
-            }
+            // Depart (demission, retraite...) : les fiches des campagnes en cours
+            // ou a venir sont archivees avec leurs notes, plus jamais effacees.
+            // Une fiche cloturee n'est pas modifiee.
+            campaignRepositoryPort.findByStatusCodeIn(List.of("0", "1")).forEach(campaign ->
+                    scoreCardRepositoryPort.findByAssessed_IdAndCampaignId(employeeDomain.id(), campaign.getId())
+                            .filter(scorecard -> scorecard.status() == null
+                                    || !"2".equals(scorecard.status().getCode()))
+                            .ifPresent(scoreCardRepositoryPort::archive));
             return true;
         }
         return false;
+    }
+
+    /**
+     * Rend a un employe reactive le poste qu'il occupait a son depart, si ce
+     * poste existe encore et qu'il est vacant. Sinon, la RH lui en choisit un.
+     */
+    private void restorePreviousJob(EmployeeDomain employee) {
+        if (jobRepositoryPort.findByEmployeeId(employee.id()).isPresent()) {
+            return;
+        }
+        employeeDeparturePort.lastJobOf(employee.id())
+                .flatMap(jobRepositoryPort::findById)
+                .filter(job -> !job.isDeleted() && job.getEmployeeId() == null)
+                .ifPresentOrElse(job -> {
+                    try {
+                        jobUseCases.assignJobToEmployee(new AssignJobToEmployeeCommand(job.getId(), employee.id()));
+                        LOGGER.info("Poste {} rendu a {}", job.getId(), employee.email());
+                    } catch (Exception e) {
+                        LOGGER.error("Poste non rendu a {}", employee.email(), e);
+                    }
+                }, () -> LOGGER.info("Ancien poste de {} indisponible : a reattribuer", employee.email()));
     }
 
     @Override
@@ -651,7 +855,8 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
                 EmployeeDomain employeeDomain = employeeToReactivate.get();
 
                 LOGGER.info("Employee {} is before reactivating", employeeDomain);
-                if (employeeDomain.isNotLocked()) {
+                boolean wasDeleted = employeeDomain.isDeleted();
+                if (!wasDeleted && employeeDomain.isNotLocked()) {
                     LOGGER.info("Employee {} is already active", employeeDomain.isNotLocked());
                     throw new ApplicationException("Cet employé est déjà actif");
                 }
@@ -659,6 +864,15 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
                 employeeDomain.setIsDeleted(false);
                 employeeDomain.setLocked(true);
                 employeeRepository.updateAndSave(employeeDomain);
+
+                // Retour d'un employe supprime : ses fiches archivees au depart
+                // reviennent, notes comprises, pour les campagnes en cours ou a
+                // venir. Son poste, lui, est a lui reattribuer.
+                if (wasDeleted) {
+                    campaignRepositoryPort.findByStatusCodeIn(List.of("0", "1")).forEach(campaign ->
+                            scoreCardRepositoryPort.restoreLastArchived(employeeDomain.id(), campaign.getId()));
+                    restorePreviousJob(employeeDomain);
+                }
                 LOGGER.info("Employee {} is reactivated", employeeDomain);
                 loginAttemptService.evictUserFromLoginAttemptCache(employeeDomain.email());
                 return true;

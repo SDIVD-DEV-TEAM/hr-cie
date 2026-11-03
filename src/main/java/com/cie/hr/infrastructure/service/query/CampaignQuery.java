@@ -16,6 +16,7 @@ import org.springframework.stereotype.Service;
 
 import com.cie.hr.common.event.StartCampaignEvent;
 import com.cie.hr.common.event.listeners.SendStartCampaignEmailEventListener;
+import com.cie.hr.common.utils.ScorecardManagerAssigner;
 import com.cie.hr.infrastructure.entity.CampaignEntity;
 import com.cie.hr.infrastructure.entity.EmployeeEntity;
 import com.cie.hr.infrastructure.entity.ScorecardEntity;
@@ -45,6 +46,7 @@ public class CampaignQuery {
     private final StatusJpaRepository statusJpaRepository;
     private final ScorecardJpaRepository scorecardJpaRepository;
     private final SendStartCampaignEmailEventListener sendStartCampaignEmailEventListener;
+    private final ScorecardManagerAssigner scorecardManagerAssigner;
 
     private final Logger LOGGER = LoggerFactory.getLogger(getClass());
 
@@ -53,13 +55,15 @@ public class CampaignQuery {
                          AsyncEmailBatchService asyncEmailBatchService,
                          StatusJpaRepository statusJpaRepository,
                          ScorecardJpaRepository scorecardJpaRepository,
-                         SendStartCampaignEmailEventListener sendStartCampaignEmailEventListener) {
+                         SendStartCampaignEmailEventListener sendStartCampaignEmailEventListener,
+                         ScorecardManagerAssigner scorecardManagerAssigner) {
         this.campaignJpaRepository = campaignJpaRepository;
         this.employeeJpaRepository = employeeJpaRepository;
         this.asyncEmailBatchService = asyncEmailBatchService;
         this.statusJpaRepository = statusJpaRepository;
         this.scorecardJpaRepository = scorecardJpaRepository;
         this.sendStartCampaignEmailEventListener = sendStartCampaignEmailEventListener;
+        this.scorecardManagerAssigner = scorecardManagerAssigner;
     }
 
     public List<CampaignVm> readAll() {
@@ -111,6 +115,20 @@ public class CampaignQuery {
         return campaignJpaRepository.findFirstByStatusCodeAndDeletedFalse(code).map(CampaignMapper::toCampaignVm);
     }
 
+    /**
+     * La campagne cloturee la plus recente — par date de fin.
+     *
+     * <p>Le point d'acces utilisait `readCampaignByStatusCode("2")`, un
+     * `findFirst` sans ordre : des que deux campagnes sont closes, la base
+     * rendait l'une ou l'autre. Les ecrans « Campagne precedente » et
+     * « Demandes de derogation » pouvaient donc afficher une campagne plus
+     * ancienne que celle sur laquelle la derogation est seule permise.</p>
+     */
+    public Optional<CampaignVm> readLastClosedCampaign() {
+        return campaignJpaRepository.findFirstByStatusCodeAndDeletedFalseOrderByEndDateDesc("2")
+                .map(CampaignMapper::toCampaignVm);
+    }
+
     public List<CampaignVm> readCampaignsByStatusClosed() {
         return campaignJpaRepository.findAllByStatusCodeOrderByStartDateDesc("2").stream().map(CampaignMapper::toCampaignVm).toList();
     }
@@ -145,6 +163,13 @@ public class CampaignQuery {
                     LOGGER.info("Status inProgress found");
                     campaignEntity.setStatus(statusInProgressEntity.get());
                     campaignJpaRepository.save(campaignEntity);
+
+                    // Les fiches naissent sans evaluateur. L'attribution etait
+                    // confiee a la seule tache de 2h du matin : la campagne
+                    // s'ouvrait, les courriels de lancement partaient, et
+                    // personne n'avait la moindre fiche a noter jusqu'au
+                    // lendemain. On attribue au moment ou l'on annonce.
+                    scorecardManagerAssigner.assignMissingManagers(campaignEntity);
                     List<StartCampaignEvent> startCampaignEvents = new ArrayList<>();
                     List<ScorecardEntity> scorecardEntityList = scorecardJpaRepository.findByDeletedFalseAndCampaignId(campaignEntity.getId());
                     LOGGER.info("Send email startCampaignEvents size {}", scorecardEntityList.size());

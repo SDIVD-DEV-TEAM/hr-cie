@@ -20,4 +20,13 @@ public interface ScoreCardRepositoryPort extends AbstractRepository<ScorecardDom
     Optional<ScorecardDomain> findByAssessed_IdAndCampaignId(UUID id, UUID campaignId);
 
     void delete(ScorecardDomain scorecardDomain);
+
+    /** Retire la fiche des listes en la gardant en base, notes comprises. */
+    void archive(ScorecardDomain scorecardDomain);
+
+    /**
+     * Remet en service la derniere fiche archivee de l'employe pour cette
+     * campagne, s'il n'en a pas d'active. Renvoie vrai si une fiche a ete rendue.
+     */
+    boolean restoreLastArchived(UUID assessedId, UUID campaignId);
 }

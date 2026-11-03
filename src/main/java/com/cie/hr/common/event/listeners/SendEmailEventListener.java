@@ -42,6 +42,6 @@ public class SendEmailEventListener implements CreateEmployeeRequestMessagePubli
         employeeDomain.addNewPasswordToAStore(encryptedPass);
         this.employeeRepository.save(employeeDomain);
 
-        this.emailRepositoryPort.sendCreateAccountEmail(employeeDomain.email(), "[Evaluation RH] - Création de compte", "create_account", defaultPassword, employeeDomain.lastname() + " " + employeeDomain.firstname());
+        this.emailRepositoryPort.sendCreateAccountEmail(employeeDomain.email(), "[Évaluation RH] - Création de compte", "create_account", defaultPassword, employeeDomain.lastname() + " " + employeeDomain.firstname());
     }
 }

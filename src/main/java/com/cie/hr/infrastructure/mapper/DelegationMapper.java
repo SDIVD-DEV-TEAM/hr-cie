@@ -21,6 +21,9 @@ public class DelegationMapper {
                 .receiver(EmployeeMapper.toEmployeeDomain(entity.getReceiver()))
                 .giver(EmployeeMapper.toEmployeeDomain(entity.getGiver()))
                 .reason(entity.getReason())
+                .removalReason(entity.getRemovalReason())
+                .removedBy(EmployeeMapper.toEmployeeDomain(entity.getRemovedBy()))
+                .previousManager(EmployeeMapper.toEmployeeDomain(entity.getPreviousManager()))
                 .build();
     }
     public static  DelegationEntity toEntity(Delegation domain) {
@@ -31,6 +34,9 @@ public class DelegationMapper {
                 .receiver(EmployeeMapper.toEmployeeEntity(domain.getReceiver()))
                 .giver(EmployeeMapper.toEmployeeEntity(domain.getGiver()))
                 .reason(domain.getReason())
+                .removalReason(domain.getRemovalReason())
+                .removedBy(EmployeeMapper.toEmployeeEntity(domain.getRemovedBy()))
+                .previousManager(EmployeeMapper.toEmployeeEntity(domain.getPreviousManager()))
                 .build();
         delegation.setId(domain.getId());
         delegation.setDeleted(delegation.isDeleted());
@@ -69,6 +75,15 @@ public class DelegationMapper {
 
         if (!Objects.equals(domain.getReason(), entity.getReason())) {
             entity.setReason(domain.getReason());
+        }
+
+        if (!Objects.equals(domain.getRemovalReason(), entity.getRemovalReason())) {
+            entity.setRemovalReason(domain.getRemovalReason());
+        }
+
+        EmployeeEntity removedByEmployee = EmployeeMapper.toEmployeeEntity(domain.getRemovedBy());
+        if (removedByEmployee != null && !Objects.equals(entity.getRemovedBy(), removedByEmployee)) {
+            entity.setRemovedBy(removedByEmployee);
         }
 
         if (!Objects.equals(domain.getDeleted(), entity.isDeleted())) {

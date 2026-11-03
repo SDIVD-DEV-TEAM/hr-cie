@@ -9,6 +9,7 @@ import com.cie.hr.common.security.port.CustomAuthenticationManager;
 import com.cie.hr.domain.entity.Disputes;
 import com.cie.hr.domain.entity.EmployeeDomain;
 import com.cie.hr.domain.entity.ScorecardDomain;
+import com.cie.hr.domain.entity.Campaign;
 import com.cie.hr.domain.entity.Status;
 import com.cie.hr.domain.port.DisputeRepositoryPort;
 import com.cie.hr.domain.port.EmployeeRepositoryPort;
@@ -87,6 +88,18 @@ public class DisputesUseCasesAdapter implements DisputesUseCases {
         Status status = scorecardDomain.status();
         if (!status.getName().equals("evaluated")) {
             throw new ApplicationException("Cette action n'est possible que pour les fiches déjà évaluée");
+        }
+
+        // Une campagne cloturee ne se conteste plus.
+        //
+        // Seul l'etat de la FICHE etait verifie. Une fiche reste « evaluee »
+        // tant que son titulaire ne l'a pas validee : un recours restait donc
+        // recevable des semaines apres la fin de la campagne, alors que la
+        // periode de contestation est precisement ce que la campagne delimite.
+        Campaign campaign = scorecardDomain.campaign();
+        if (campaign != null && campaign.getStatus() != null
+                && "2".equals(campaign.getStatus().getCode())) {
+            throw new ApplicationException("La campagne est terminée : il n'est plus possible de faire recours");
         }
         var findDisputeStatus = statusRepositoryPort.findByName("dispute");
         if (findDisputeStatus.isEmpty()) {

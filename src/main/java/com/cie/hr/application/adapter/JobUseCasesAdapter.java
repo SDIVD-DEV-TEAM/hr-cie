@@ -1,5 +1,7 @@
 package com.cie.hr.application.adapter;
 
+import com.cie.hr.domain.port.DelegationRepositoryPort;
+import com.cie.hr.common.utils.SuperiorJobResolver;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
@@ -82,6 +84,10 @@ public class JobUseCasesAdapter implements JobUseCases {
 
     private final NoteDistributionRepositoryPort noteDistributionRepositoryPort;
 
+    private final SuperiorJobResolver superiorJobResolver;
+
+    private final DelegationRepositoryPort delegationRepositoryPort;
+
     public JobUseCasesAdapter(OrganizationRepositoryPort organizationRepositoryPort, JobRepositoryPort jobRepositoryPort,
                               EmployeeRepositoryPort employeeRepository, GradeRepositoryPort gradeRepositoryPort,
                               CheckRHEmployee checkRHEmployee, ScoreCardRepositoryPort scoreCardRepositoryPort,
@@ -89,7 +95,11 @@ public class JobUseCasesAdapter implements JobUseCases {
                               ScorecardExpertTemplateRepositoryPort scorecardExpertTemplateRepositoryPort,
                               ScorecardManagerTemplateRepositoryPort scorecardManagerTemplateRepositoryPort,
                               StatusRepositoryPort statusRepositoryPort,
-                              NoteDistributionRepositoryPort noteDistributionRepositoryPort) {
+                              NoteDistributionRepositoryPort noteDistributionRepositoryPort,
+                              SuperiorJobResolver superiorJobResolver,
+                              DelegationRepositoryPort delegationRepositoryPort) {
+        this.superiorJobResolver = superiorJobResolver;
+        this.delegationRepositoryPort = delegationRepositoryPort;
         this.organizationRepositoryPort = organizationRepositoryPort;
         this.jobRepositoryPort = jobRepositoryPort;
         this.employeeRepository = employeeRepository;
@@ -140,12 +150,9 @@ public class JobUseCasesAdapter implements JobUseCases {
         if (organization.isEmpty())
             throw new ApplicationException("Cette organisation n'existe pas");
 
-        // Get Parent - utiliser la nouvelle méthode pour trouver le manager
-        // qui remonte la hiérarchie organisationnelle
-        Job parentJob = organizationRepositoryPort.findManagerForJob(organization.get().getId(), null);
-        if (parentJob == null) {
-            LOGGER.warn("Aucun manager trouvé pour l'organisation {}, parent_id sera null", organization.get().getId());
-        }
+        // Poste superieur : celui choisi par la RH, sinon la proposition. Une
+        // egalite entre deux chefs possibles n'est jamais tranchee au hasard.
+        UUID parentId = resolveParentId(null, command.parentId(), command.gradeId(), organization.get().getId());
 
         String finalGrade = grade.get().getCode();
 
@@ -155,7 +162,7 @@ public class JobUseCasesAdapter implements JobUseCases {
                 .grade(grade.get())
                 .organizationId(organization.get())
                 .employeeId(employeeDomain)
-                .parentId(parentJob != null ? parentJob.getId() : null).build();
+                .parentId(parentId).build();
 
         newJob.checkBusinessRules(jobRepositoryPort, employeeRepository);
 
@@ -170,7 +177,18 @@ public class JobUseCasesAdapter implements JobUseCases {
                 // Find if scorecard already exist
                 var findScorecard = scoreCardRepositoryPort.findByAssessed_IdAndCampaignId(employeeDomain.id(), campaign.getId());
 
-                findScorecard.ifPresent(scoreCardRepositoryPort::delete);
+                // Une fiche deja entamee garde ses notes. Du meme modele, elle
+                // reste la fiche active ; d'un autre modele, elle est archivee
+                // et une fiche du bon modele est creee a cote.
+                if (findScorecard.isPresent() && !isNotStarted(findScorecard.get())) {
+                    // Une fiche cloturee n'est plus jamais modifiee.
+                    if (isClosed(findScorecard.get()) || matchesGrade(findScorecard.get(), finalGrade)) {
+                        return;
+                    }
+                    scoreCardRepositoryPort.archive(findScorecard.get());
+                } else {
+                    findScorecard.ifPresent(scoreCardRepositoryPort::delete);
+                }
 
                 if (finalGrade.equals("CE")) {
                     var scorecardForExpert = scorecardExpertTemplateRepositoryPort.findFirstByTypeAndActiveTrue(2);
@@ -222,6 +240,11 @@ public class JobUseCasesAdapter implements JobUseCases {
 
         jobRepositoryPort.save(newJob);
 
+        // L'evaluateur de la fiche creee ci-dessus : le titulaire du poste superieur.
+        if (employeeDomain != null) {
+            updateScorecardManager(employeeDomain, newJob);
+        }
+
         return newJob.getId();
     }
 
@@ -256,12 +279,14 @@ public class JobUseCasesAdapter implements JobUseCases {
         if (currentOrganization.isEmpty())
             throw new ApplicationException("Cette organisation n'existe pas");
 
-        // Utiliser la nouvelle méthode pour trouver le manager
-        // qui remonte la hiérarchie organisationnelle
-        Job parentJob = organizationRepositoryPort.findManagerForJob(currentOrganization.get().getId(), command.jobId());
-        if (parentJob == null) {
-            LOGGER.warn("Aucun manager trouvé pour l'organisation {}, parent_id sera null", currentOrganization.get().getId());
-        }
+        // Poste superieur : celui choisi par la RH ; sans choix, on garde le
+        // lien existant au lieu de le recalculer.
+        UUID existingParentId = jobRepositoryPort.findById(command.jobId()).map(Job::getParentId).orElse(null);
+        UUID parentId = job.parentId() != null
+                ? resolveParentId(command.jobId(), job.parentId(), job.gradeId(), currentOrganization.get().getId())
+                : existingParentId != null
+                        ? existingParentId
+                        : resolveParentId(command.jobId(), null, job.gradeId(), currentOrganization.get().getId());
 
         LOGGER.info("Before start creating JobUpate");
         var jobUpdates = Job.newBuilder()
@@ -269,7 +294,7 @@ public class JobUseCasesAdapter implements JobUseCases {
                 .title(job.title())
                 .code(job.code())
                 .organizationId(currentOrganization.get())
-                .parentId(parentJob != null ? parentJob.getId() : null)
+                .parentId(parentId)
                 .grade(currentGrade)
                 .employeeId(employeeDomain)
                 .build();
@@ -299,15 +324,16 @@ public class JobUseCasesAdapter implements JobUseCases {
                 updateScorecardManager(jobRefreshed.getEmployeeId(), jobRefreshed);
             }
             
-            // Recalculer les parent_id des postes dans les organisations enfants
-            // si le poste modifié est potentiellement un chef (a un grade et un employé)
-            if (jobRefreshed.getGrade() != null && jobRefreshed.getEmployeeId() != null) {
-                recalculateChildJobsParent(jobRefreshed.getOrganizationId().getId());
-            }
+            // Les subordonnes de ce poste suivent son titulaire. Les liens
+            // « poste superieur » des autres postes ne sont plus touches.
+            refreshSubordinateManagers(jobRefreshed);
 
             // Ensure scorecard exists for the employee if added/modified during an active campaign
             if (jobRefreshed.getEmployeeId() != null) {
+                replaceScorecardsForNewJob(jobRefreshed.getEmployeeId().id(), jobRefreshed.getGrade().getCode());
                 createScorecardForEmployee(jobRefreshed.getEmployeeId(), jobRefreshed.getGrade().getCode());
+                // La fiche qui vient d'etre creee recoit elle aussi son evaluateur.
+                updateScorecardManager(jobRefreshed.getEmployeeId(), jobRefreshed);
             }
             
             return jobRefreshed.getId();
@@ -358,8 +384,10 @@ public class JobUseCasesAdapter implements JobUseCases {
                 throw new ApplicationException("Veuillez sélectionner un employée si vous souhaitez affecter ce poste");
             } else {
                 jobDomain.setEmployeeId(null);
-                deleteScorecard(currentEmployee.id());
+                // Retrait du poste : l'employe garde ses fiches et ses notes.
                 jobRepositoryPort.updateAndSave(jobDomain);
+                // Poste devenu vacant : ses subordonnes remontent au poste pourvu suivant.
+                refreshSubordinateManagers(jobDomain);
                 return true;
             }
         } else {
@@ -380,19 +408,26 @@ public class JobUseCasesAdapter implements JobUseCases {
                 findEmployeeJob.setEmployeeId(null);
                 jobRepositoryPort.updateAndSave(findEmployeeJob);
                 
-                deleteScorecard(employee.get().id());
+                refreshSubordinateManagers(findEmployeeJob);
             }
 
             // Affecter au nouveau poste (toujours exécuté)
             jobDomain.setEmployeeId(employee.get());
             jobRepositoryPort.updateAndSave(jobDomain);
+            // Nouveau poste : une fiche pas encore commencee est refaite pour lui.
+            // Une fiche entamee garde ses notes ; si le poste change de modele
+            // (Conseiller & Expert / manager), elle est archivee et une fiche du
+            // bon modele est creee. Vaut aussi pour la fiche gardee apres un
+            // retrait de poste.
+            replaceScorecardsForNewJob(employee.get().id(), jobDomain.getGrade().getCode());
             createScorecardForEmployee(employee.get(), jobDomain.getGrade().getCode());
             
             // Mettre à jour le manager dans les scorecards actives de l'employé
             updateScorecardManager(employee.get(), jobDomain);
             
-            // Recalculer les parent_id des postes dans les organisations enfants
-            recalculateChildJobsParent(jobDomain.getOrganizationId().getId());
+            // Les subordonnes de ce poste ont desormais ce titulaire pour
+            // evaluateur. Le reste de l'organigramme n'est pas modifie.
+            refreshSubordinateManagers(jobDomain);
             
             return true;
         }
@@ -444,7 +479,9 @@ public class JobUseCasesAdapter implements JobUseCases {
             }
 
             int count = 1;
-            for (int i = 1; i < sheet.getLastRowNum(); i++) {
+            // `<=` : getLastRowNum() est l'index de la DERNIERE ligne ; avec `<`,
+            // le dernier objectif du contrat n'etait jamais importe.
+            for (int i = 1; i <= sheet.getLastRowNum(); i++) {
                 Row row = sheet.getRow(i);
                 if (row == null) {
                     continue;
@@ -518,15 +555,34 @@ public class JobUseCasesAdapter implements JobUseCases {
         return campaignRepositoryPort.findByStatusCodeIn(codes);
     }
 
-    private void deleteScorecard(UUID employeeId) {
-        var checkCampaign = getNotStartedAndRunningCampaign();
-        if (!checkCampaign.isEmpty()) {
-            checkCampaign.forEach(campaign -> {
-                // Check if ongoing evaluation
-                var checkEvaluation = scoreCardRepositoryPort.findByAssessed_IdAndCampaignId(employeeId, campaign.getId());
-                checkEvaluation.ifPresent(scoreCardRepositoryPort::delete);
-            });
-        }
+    private static boolean isNotStarted(ScorecardDomain scorecard) {
+        return scorecard.status() == null || "0".equals(scorecard.status().getCode());
+    }
+
+    private static boolean isClosed(ScorecardDomain scorecard) {
+        return scorecard.status() != null && "2".equals(scorecard.status().getCode());
+    }
+
+    /** La fiche suit le modele qu'appelle ce grade : expert pour CE, manager sinon. */
+    private static boolean matchesGrade(ScorecardDomain scorecard, String gradeCode) {
+        boolean expertGrade = "CE".equals(gradeCode);
+        return expertGrade == (scorecard.scorecardForExpert() != null);
+    }
+
+    private void replaceScorecardsForNewJob(UUID employeeId, String gradeCode) {
+        getNotStartedAndRunningCampaign().forEach(campaign ->
+                scoreCardRepositoryPort.findByAssessed_IdAndCampaignId(employeeId, campaign.getId())
+                        .ifPresent(scorecard -> {
+                            if (isClosed(scorecard)) {
+                                // Une fiche cloturee n'est plus jamais modifiee.
+                                return;
+                            }
+                            if (isNotStarted(scorecard)) {
+                                scoreCardRepositoryPort.delete(scorecard);
+                            } else if (!matchesGrade(scorecard, gradeCode)) {
+                                scoreCardRepositoryPort.archive(scorecard);
+                            }
+                        }));
     }
 
     private void createScorecardForEmployee(EmployeeDomain employee, String grade) {
@@ -600,12 +656,19 @@ public class JobUseCasesAdapter implements JobUseCases {
             if (scorecardOpt.isPresent()) {
                 ScorecardDomain scorecard = scorecardOpt.get();
                 
-                // Trouver le manager via l'organisation parente
-                Job managerJob = organizationRepositoryPort.findManagerForJob(
-                    job.getOrganizationId().getId(), 
-                    job.getId()
-                );
+                // L'evaluateur est le titulaire du poste superieur (postes
+                // vacants sautes). Sans poste superieur pourvu, l'evaluateur
+                // en place est conserve : l'ancienne regle « chef de
+                // l'organisation parente » designait un collegue en cas
+                // d'egalite de rang.
+                Job managerJob = findOccupiedSuperior(job);
                 
+                // Une fiche deleguee garde l'evaluateur choisi par delegation.
+                if (delegationRepositoryPort.findByEmployeeIdAndCampaignId(employee.id(), campaign.getId()).isPresent()) {
+                    LOGGER.info("Fiche de {} deleguee : evaluateur inchange", employee.email());
+                    continue;
+                }
+
                 // Protection : Ne mettre à jour que si le statut est "0" (Not Started)
                 // Les évaluations commencées (1) ou terminées (2, 3) conservent leur manager
                 if (scorecard.status() != null && "0".equals(scorecard.status().getCode())) {
@@ -624,52 +687,63 @@ public class JobUseCasesAdapter implements JobUseCases {
     }
 
     /**
-     * Recalcule automatiquement le parent_id de tous les postes dans les organisations enfants
-     * lorsque le chef de l'organisation actuelle change.
-     * 
-     * @param organizationId L'ID de l'organisation dont le chef a potentiellement changé
+     * Poste superieur d'un poste : le choix de la RH s'il y en a un, verifie ;
+     * sinon la proposition calculee. Une egalite entre plusieurs chefs
+     * possibles est refusee : la RH doit choisir.
      */
-    private void recalculateChildJobsParent(UUID organizationId) {
-        LOGGER.info("Recalcul des parent_id pour les enfants de l'organisation {}", organizationId);
-        
-        // 1. Récupérer le nouveau chef de l'organisation actuelle
-        Job chiefJob = organizationRepositoryPort.findChiefJob(organizationId);
-        UUID newParentId = chiefJob != null ? chiefJob.getId() : null;
-        
-        LOGGER.info("Nouveau chef trouvé: {}", newParentId != null ? newParentId : "AUCUN");
-        
-        // 2. Récupérer toutes les organisations enfants directes
-        List<Organization> childOrganizations = organizationRepositoryPort.findByParentId(organizationId);
-        
-        if (childOrganizations.isEmpty()) {
-            LOGGER.info("Aucune organisation enfant trouvée pour {}", organizationId);
+    private UUID resolveParentId(UUID jobId, UUID chosenParentId, UUID gradeId, UUID organizationId) {
+        if (chosenParentId != null) {
+            superiorJobResolver.validate(jobId, chosenParentId, gradeId);
+            return chosenParentId;
+        }
+        SuperiorJobResolver.Suggestion suggestion = superiorJobResolver.suggest(organizationId, gradeId, jobId);
+        if (suggestion.ambiguous()) {
+            throw new ApplicationException("Plusieurs postes peuvent etre le poste superieur de ce poste : "
+                    + "veuillez choisir le poste superieur");
+        }
+        return suggestion.suggestedId();
+    }
+
+    /**
+     * Les subordonnes d'un poste dont le titulaire change : leurs fiches non
+     * commencees passent au nouveau titulaire, ou, si le poste est vacant, au
+     * poste pourvu suivant. On traverse les postes subordonnes vacants, dont
+     * les propres subordonnes etaient evalues par-dessus eux.
+     */
+    private void refreshSubordinateManagers(Job job) {
+        refreshSubordinateManagers(job, 0);
+    }
+
+    private void refreshSubordinateManagers(Job job, int depth) {
+        if (depth > 20) {
             return;
         }
-        
-        LOGGER.info("Nombre d'organisations enfants trouvées: {}", childOrganizations.size());
-        
-        // 3. Pour chaque organisation enfant, mettre à jour tous ses postes
-        int totalUpdated = 0;
-        for (Organization childOrg : childOrganizations) {
-            List<Job> jobsToUpdate = jobRepositoryPort.findByOrganizationId(childOrg.getId());
-            
-            for (Job job : jobsToUpdate) {
-                // Force le parent selon la hiérarchie organisationnelle
-                if (!java.util.Objects.equals(job.getParentId(), newParentId)) {
-                    job.setParentId(newParentId);
-                    jobRepositoryPort.updateAndSave(job);
-                    
-                    // Propager le changement de manager aux scorecards de l'employé
-                    if (job.getEmployeeId() != null) {
-                        updateScorecardManager(job.getEmployeeId(), job);
-                    }
-                    
-                    totalUpdated++;
-                    LOGGER.debug("Mis à jour parent_id pour job {} vers {}", job.getId(), newParentId);
-                }
+        for (Job child : jobRepositoryPort.findByParentId(job.getId())) {
+            if (child.getId().equals(job.getId())) {
+                continue;
+            }
+            if (child.getEmployeeId() != null) {
+                updateScorecardManager(child.getEmployeeId(), child);
+            } else {
+                refreshSubordinateManagers(child, depth + 1);
             }
         }
-        
-        LOGGER.info("Recalcul terminé: {} postes mis à jour", totalUpdated);
+    }
+
+    /** Premier poste superieur pourvu, en remontant l'organigramme des postes. */
+    private Job findOccupiedSuperior(Job job) {
+        UUID parentId = job.getParentId();
+        int guard = 0;
+        while (parentId != null && guard++ < 20) {
+            Job parent = jobRepositoryPort.findById(parentId).orElse(null);
+            if (parent == null) {
+                return null;
+            }
+            if (parent.getEmployeeId() != null && !parent.getId().equals(job.getId())) {
+                return parent;
+            }
+            parentId = parent.getParentId();
+        }
+        return null;
     }
 }

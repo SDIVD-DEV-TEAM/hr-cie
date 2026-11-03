@@ -1,5 +1,6 @@
 package com.cie.hr.application.controller;
 
+import com.cie.hr.common.utils.SuperiorJobResolver;
 import java.util.UUID;
 
 import org.springframework.http.ResponseEntity;
@@ -50,12 +51,15 @@ public class JobController {
     private final JobQuery jobQuery;
     private final JobRepositoryPort jobRepositoryPort;
     private final HandleRequestResponse handleRequestResponse;
+    private final SuperiorJobResolver superiorJobResolver;
 
-    public JobController(JobUseCases jobUseCases, JobQuery jobQuery, JobRepositoryPort jobRepositoryPort, HandleRequestResponse handleRequestResponse) {
+    public JobController(JobUseCases jobUseCases, JobQuery jobQuery, JobRepositoryPort jobRepositoryPort, HandleRequestResponse handleRequestResponse,
+                         SuperiorJobResolver superiorJobResolver) {
         this.jobUseCases = jobUseCases;
         this.jobQuery = jobQuery;
         this.jobRepositoryPort = jobRepositoryPort;
         this.handleRequestResponse = handleRequestResponse;
+        this.superiorJobResolver = superiorJobResolver;
     }
 
     @GetMapping
@@ -137,6 +141,15 @@ public class JobController {
     @Operation(description = "Returns all jobs with employee info which are under line management of job id passed in parameter")
     ResponseEntity<BaseResponseEntity<Object>> retrieveAllAvailableJobsInOrganization(@PathVariable(name = "organizationId") UUID organizationId) {
         return handleRequestResponse.handleRequest(() -> jobQuery.readAllAvailableJobsInOrganization(organizationId));
+    }
+
+    @GetMapping("/superior-options")
+    @Operation(description = "Postes superieurs possibles pour un poste, avec une proposition")
+    ResponseEntity<BaseResponseEntity<Object>> superiorOptions(
+            @RequestParam(name = "organizationId", required = false) UUID organizationId,
+            @RequestParam(name = "gradeId") UUID gradeId,
+            @RequestParam(name = "jobId", required = false) UUID jobId) {
+        return handleRequestResponse.handleRequest(() -> superiorJobResolver.options(organizationId, gradeId, jobId));
     }
 
     @GetMapping("/jobs-in-organization/{organizationId}")

@@ -29,7 +29,6 @@ import com.cie.hr.domain.entity.Campaign;
 import com.cie.hr.domain.entity.Derogation;
 import com.cie.hr.domain.entity.EmployeeDomain;
 import com.cie.hr.domain.entity.Grade;
-import com.cie.hr.domain.entity.Profile;
 import com.cie.hr.domain.entity.ScorecardDomain;
 import com.cie.hr.domain.entity.Status;
 import com.cie.hr.domain.port.CampaignRepositoryPort;
@@ -154,7 +153,14 @@ public class ScoreCardUseCaseAdapter implements ScorecardUseCases {
             throw new ApplicationException("Template not found");
         }
 
-        Profile profile = assessed.get().profile();
+        // Le modele depend du GRADE du poste (CE = Conseiller & Expert), pas du
+        // profil d'acces : c'est aussi ce que lit l'affichage de la fiche.
+        var assessedJob = jobRepositoryPort.findByEmployeeId(assessed.get().id());
+        if (assessedJob.isEmpty()) {
+            throw new ApplicationException("Cet employé n'a pas de poste");
+        }
+        boolean isExpert = assessedJob.get().getGrade() != null
+                && "CE".equals(assessedJob.get().getGrade().getCode());
 
         var scoreCard = ScorecardDomain.newBuilder()
                 .id(Generators.timeBasedEpochGenerator().generate())
@@ -162,8 +168,8 @@ public class ScoreCardUseCaseAdapter implements ScorecardUseCases {
                 .campaign(campaign.get())
                 .manager(null)
                 .status(status.get())
-                .scorecardForExpert(profile.getCode().equals("CE") ? new EvaluationScorecardExpert(campaign.get().getId(), 0d, status.get().getName(), template.get().getFormExpert()) : null)
-                .scorecardForManagerForm(!profile.getName().equals("CE") ? new EvaluationScorecardManager(campaign.get().getId(), 0d, status.get().getName(), template.get().getFormManager()) : null)
+                .scorecardForExpert(isExpert ? new EvaluationScorecardExpert(campaign.get().getId(), 0d, status.get().getName(), template.get().getFormExpert()) : null)
+                .scorecardForManagerForm(!isExpert ? new EvaluationScorecardManager(campaign.get().getId(), 0d, status.get().getName(), template.get().getFormManager()) : null)
                 .build();
         this.scoreCardRepositoryPort.save(scoreCard);
         return scoreCard.getId();
@@ -296,6 +302,7 @@ public class ScoreCardUseCaseAdapter implements ScorecardUseCases {
             checkType = 2;
             EvaluationScorecardManager scorecardForm = command.scorecardManager();
             FormSpecialSection oldData = scorecardForm.forms().sectionD();
+            requirePositiveAchieved(oldData, scorecardForm.status());
             List<FormSpecialLine> formSpecialLineList = addScores(oldData.lines());
             FormSpecialSection formSpecialSection = new FormSpecialSection(oldData.title(), oldData.note(), oldData.type(), formSpecialLineList, oldData.coefficient(), oldData.completed());
 
@@ -313,6 +320,7 @@ public class ScoreCardUseCaseAdapter implements ScorecardUseCases {
             checkType = 1;
             EvaluationScorecardExpert scorecardForm = command.scorecardExpert();
             FormSpecialSection oldData = scorecardForm.forms().sectionB();
+            requirePositiveAchieved(oldData, scorecardForm.status());
             List<FormSpecialLine> formSpecialLineList = addScores(oldData.lines());
             FormSpecialSection formSpecialSection = new FormSpecialSection(oldData.title(), oldData.note(), oldData.type(), formSpecialLineList, oldData.coefficient(), oldData.completed());
 
@@ -379,6 +387,13 @@ public class ScoreCardUseCaseAdapter implements ScorecardUseCases {
         EmployeeDomain scorecardEmployee = checkScorecard.get().assessed();
         if (scorecardEmployee == null || !scorecardEmployee.id().equals(findEmployee.get().id())) {
             throw new ApplicationException("Cette fiche de notation semble ne pas être la vôtre");
+        }
+
+        // Une campagne cloturee ne se valide plus : la fiche reste en l'etat.
+        Campaign scorecardCampaign = checkScorecard.get().campaign();
+        if (scorecardCampaign != null && scorecardCampaign.getStatus() != null
+                && "2".equals(scorecardCampaign.getStatus().getCode())) {
+            throw new ApplicationException("La campagne est terminée : il n'est plus possible de valider cette fiche");
         }
 
         // check if scorecard can be closed
@@ -454,6 +469,35 @@ public class ScoreCardUseCaseAdapter implements ScorecardUseCases {
         return scorecard.getId();
     }
 
+    /**
+     * Un realise doit etre superieur a 0 (formules Q1 a Q4) quand la section
+     * des objectifs est validee ou la fiche envoyee. Les formules « tout ou
+     * rien » (Q5) acceptent 0 : c'est leur meilleur resultat (zero accident).
+     * Pendant la saisie des autres sections, la section des objectifs est
+     * encore vide : on ne la verifie pas.
+     */
+    private void requirePositiveAchieved(FormSpecialSection section, String status) {
+        if (section == null || section.lines() == null) {
+            return;
+        }
+        if (!section.completed() && !"evaluated".equals(status)) {
+            return;
+        }
+        for (FormSpecialLine line : section.lines()) {
+            if (line.noteId() == null) {
+                continue;
+            }
+            boolean allOrNothing = noteDistributionRepositoryPort.findById(line.noteId())
+                    .map(distribution -> distribution.isAllOrNothing())
+                    .orElse(false);
+            double achieved = line.achieved() == null ? 0d : line.achieved();
+            if (!allOrNothing && achieved <= 0) {
+                throw new ApplicationException("Le réalisé de « " + line.title()
+                        + " » doit être supérieur à 0");
+            }
+        }
+    }
+
     double calc(List<FormSpecialLine> lines) {
         return lines.parallelStream().map(e -> e.note() * e.coefficient()).mapToDouble(Double::doubleValue).sum();
     }
@@ -467,7 +511,12 @@ public class ScoreCardUseCaseAdapter implements ScorecardUseCases {
                     var noteDescription = noteDistributionRepositoryPort.findById(elt.noteId());
                     if (noteDescription.isPresent()) {
                         String way = noteDescription.get().getWay();
-                        if (noteDescription.get().isAllOrNothing()) {
+                        if (!noteDescription.get().isAllOrNothing() && achieved <= 0) {
+                            // Realise non saisi : l'objectif n'est pas encore
+                            // note. Il ne doit valoir ni 5 (ancienne regle,
+                            // qui gonflait la note) ni 1.
+                            note = 0;
+                        } else if (noteDescription.get().isAllOrNothing()) {
                             if (way.equals("Down") && achieved == 0.0 || way.equals("Up") && achieved == elt.objective()) {
                                 note = 5;
                             } else {

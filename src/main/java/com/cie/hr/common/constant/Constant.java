@@ -11,6 +11,8 @@ public class Constant {
     public static final String FOUND_USER_BY_USERNAME = "Renvoyer l'utilisateur trouvé par nom d'utilisateur : ";
     public static final String NO_USER_FOUND_BY_EMAIL = "Aucun utilisateur trouvé pour l'e-mail : ";
 
+    /** Droit unique du jeton d'un compte desactive : consultation seule de ses fiches. */
+    public static final String DEACTIVATED_AUTHORITY = "DESACTIVE";
     public static final String HTTP_MESSAGE_OK = "Opération réalisée avec succès";
     public static final long EXPIRATION_TIME_RESET_PASSWORD = 600_000;
     public static final long EXPIRATION_TIME = 432_000_000; // 5 days expressed in milliseconds

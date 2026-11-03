@@ -105,6 +105,12 @@ public class EmployeeRepositoryAdapter implements EmployeeRepositoryPort, UserDe
     }
 
     @Override
+    public Optional<EmployeeDomain> findDeactivatedByEmail(String email) {
+        return this.employeeJpaRepository.findFirstByEmailAndDeletedTrueOrderByCreatedDesc(email)
+                .map(EmployeeMapper::toEmployeeDomain);
+    }
+
+    @Override
     public Optional<Boolean> existsById(UUID id) {
         return Optional.of(employeeJpaRepository.existsById(id));
     }
@@ -117,6 +123,11 @@ public class EmployeeRepositoryAdapter implements EmployeeRepositoryPort, UserDe
     @Override
     public UserDetails loadUserByUsername(String username) throws UsernameNotFoundException {
         var employeeEntity = this.employeeJpaRepository.findByEmailAndDeletedFalse(username);
+        // Un compte desactive peut encore se connecter, en consultation seule :
+        // le jeton qu'il recoit ne lui ouvre que ses propres fiches.
+        if (employeeEntity.isEmpty()) {
+            employeeEntity = this.employeeJpaRepository.findFirstByEmailAndDeletedTrueOrderByCreatedDesc(username);
+        }
         if (employeeEntity.isEmpty()) {
             LOGGER.error(NO_USER_FOUND_BY_USERNAME + "{}", username);
             throw new UsernameNotFoundException(NO_USER_FOUND_BY_USERNAME + username);

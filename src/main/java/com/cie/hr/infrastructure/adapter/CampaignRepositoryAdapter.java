@@ -63,8 +63,30 @@ public class CampaignRepositoryAdapter implements CampaignRepositoryPort {
     }
 
     @Override
-    public boolean checkIfEndDateGreaterThan(Date date) {
-        return campaignJpaRepository.existsByEndDateGreaterThan(date);
+    public boolean overlapsExistingCampaign(Date startDate, Date endDate) {
+        // L'ordre des arguments n'est pas une coquille : une campagne existante
+        // chevauche la nouvelle si elle COMMENCE avant que celle-ci ne finisse
+        // ET se TERMINE apres que celle-ci a commence.
+        return campaignJpaRepository
+                .existsByDeletedFalseAndStartDateLessThanAndEndDateGreaterThan(endDate, startDate);
+    }
+
+    @Override
+    public boolean existsCampaignNamed(String name, UUID excludedId) {
+        if (name == null || name.isBlank()) {
+            return false;
+        }
+        String trimmed = name.trim();
+        return excludedId == null
+                ? campaignJpaRepository.existsByDeletedFalseAndNameIgnoreCase(trimmed)
+                : campaignJpaRepository.existsByDeletedFalseAndNameIgnoreCaseAndIdNot(trimmed, excludedId);
+    }
+
+    @Override
+    public boolean overlapsExistingCampaign(Date startDate, Date endDate, UUID excludedId) {
+        return campaignJpaRepository
+                .existsByDeletedFalseAndIdNotAndStartDateLessThanAndEndDateGreaterThan(
+                        excludedId, endDate, startDate);
     }
 
     @Override

@@ -108,7 +108,9 @@ public class ScorecardMapper {
             entity.setJob(jobEmbeddedEntity);
         }
 
-        if (Objects.equals(domain.isAutomaticClosed(), entity.isAutomaticClosed())) {
+        // La condition etait inversee : le drapeau n'etait recopie que lorsqu'il
+        // valait deja la meme chose, c'est-a-dire jamais utilement.
+        if (!Objects.equals(domain.isAutomaticClosed(), entity.isAutomaticClosed())) {
             entity.setAutomaticClosed(domain.isAutomaticClosed());
         }
     }

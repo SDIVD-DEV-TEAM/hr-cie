@@ -37,7 +37,9 @@ public class DisputesMapper {
                     .createdAt(e.getCreatedAt())
                     .message(e.getMessage())
                     .id(e.getId())
-                    .message(e.getMessage())
+                    // L'objet du recours : il n'etait jamais recopie (le message
+                    // l'etait deux fois), et restait vide en base.
+                    .subject(e.getSubject())
                     .build()).collect(Collectors.toList());
 
             dispute.setDisputesChats(disputesEntities);
@@ -89,7 +91,9 @@ public class DisputesMapper {
                     .createdAt(e.getCreatedAt())
                     .message(e.getMessage())
                     .id(e.getId())
-                    .message(e.getMessage())
+                    // L'objet du recours : il n'etait jamais recopie (le message
+                    // l'etait deux fois), et restait vide en base.
+                    .subject(e.getSubject())
                     .build()).collect(Collectors.toList()));
         }
     }

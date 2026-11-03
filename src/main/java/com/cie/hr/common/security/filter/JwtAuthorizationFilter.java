@@ -15,9 +15,11 @@ import org.springframework.web.filter.OncePerRequestFilter;
 import java.io.IOException;
 import java.util.List;
 
+import static com.cie.hr.common.constant.Constant.DEACTIVATED_AUTHORITY;
 import static com.cie.hr.common.constant.Constant.OPTIONS_HTTP_METHOD;
 import static com.cie.hr.common.constant.Constant.TOKEN_PREFIX;
 import static org.springframework.http.HttpHeaders.AUTHORIZATION;
+import static org.springframework.http.HttpStatus.FORBIDDEN;
 import static org.springframework.http.HttpStatus.OK;
 
 /**
@@ -27,6 +29,10 @@ import static org.springframework.http.HttpStatus.OK;
  */
 @Component
 public class JwtAuthorizationFilter extends OncePerRequestFilter {
+    /** Ce qu'un compte desactive peut encore appeler. */
+    private static final java.util.Set<String> DEACTIVATED_ALLOWED_PATHS = java.util.Set.of(
+            "/api/employee/my-scorecards");
+
     private final JWTTokenProvider jwtTokenProvider;
 
     public JwtAuthorizationFilter(JWTTokenProvider jwtTokenProvider) {
@@ -48,6 +54,20 @@ public class JwtAuthorizationFilter extends OncePerRequestFilter {
             String username = jwtTokenProvider.getSubject(token);
             if (jwtTokenProvider.isTokenValid(username, token) && SecurityContextHolder.getContext().getAuthentication() == null) {
                 List<GrantedAuthority> authorities = jwtTokenProvider.getAuthorities(token);
+                // Compte desactive : seule la consultation de ses propres fiches
+                // est ouverte. Tout le reste est refuse, quel que soit l'appel.
+                boolean deactivated = authorities.stream()
+                        .anyMatch(a -> DEACTIVATED_AUTHORITY.equals(a.getAuthority()));
+                String path = request.getServletPath();
+                boolean allowed = DEACTIVATED_ALLOWED_PATHS.contains(path)
+                        || (path.startsWith("/api/employee/my-scorecards/") && "GET".equalsIgnoreCase(request.getMethod()));
+                if (deactivated && !allowed) {
+                    response.setStatus(FORBIDDEN.value());
+                    response.setContentType("application/json");
+                    response.setCharacterEncoding("UTF-8");
+                    response.getWriter().write("{\"reason\":\"DEACTIVATED\",\"message\":\"Compte désactivé : consultation seule\"}");
+                    return;
+                }
                 Authentication authentication = jwtTokenProvider.getAuthentication(username, authorities, request);
                 SecurityContextHolder.getContext().setAuthentication(authentication);
             } else {

@@ -38,7 +38,7 @@ public class SendCloseCampaignEmailEventListener implements StartCampaignRequest
         startCampaignEventList.forEach(employee -> {
             var employeeDomain = employee.getEmployee();
             try {
-                this.emailRepositoryPort.sendEmail(employeeDomain.email(), "[Evaluation RH] - Fermeture d'une campagne d'évaluation", displayDate, "campaign_close", employeeDomain.lastname() + " " + employeeDomain.firstname());
+                this.emailRepositoryPort.sendEmail(employeeDomain.email(), "[Évaluation RH] - Fermeture d'une campagne d'évaluation", displayDate, "campaign_close", employeeDomain.lastname() + " " + employeeDomain.firstname());
             } catch (MessagingException | UnsupportedEncodingException e) {
                 LOGGER.error("Error when sending email to {}", employeeDomain.email(), e);
                 throw new ApplicationException(e.getMessage());

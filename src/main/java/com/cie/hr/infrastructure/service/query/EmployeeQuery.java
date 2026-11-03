@@ -1,8 +1,11 @@
 package com.cie.hr.infrastructure.service.query;
 
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -29,7 +32,8 @@ import com.cie.hr.infrastructure.entity.ScoreRangeEntity;
 import com.cie.hr.infrastructure.entity.ScorecardEntity;
 import com.cie.hr.infrastructure.mapper.DisputesMapper;
 import com.cie.hr.infrastructure.repository.CampaignJpaRepository;
-import com.cie.hr.infrastructure.repository.DelegationJpaRepository;
+import com.cie.hr.infrastructure.repository.DelegationJpaRepository;
+import com.cie.hr.infrastructure.repository.EmployeeDepartureJpaRepository;
 import com.cie.hr.infrastructure.repository.DerogationJpaRepository;
 import com.cie.hr.infrastructure.repository.DisputesJpaRepository;
 import com.cie.hr.infrastructure.repository.EmployeeJpaRepository;
@@ -37,6 +41,7 @@ import com.cie.hr.infrastructure.repository.JobJpaRepository;
 import com.cie.hr.infrastructure.repository.ScoreRangeJpaRepository;
 import com.cie.hr.infrastructure.repository.ScorecardJpaRepository;
 import com.cie.hr.infrastructure.service.viewmodel.DashboardStat;
+import com.cie.hr.infrastructure.service.viewmodel.DelegationHistoryVm;
 import com.cie.hr.infrastructure.service.viewmodel.DisputeOnlyVm;
 import com.cie.hr.infrastructure.service.viewmodel.EmployeeListVm;
 import com.cie.hr.infrastructure.service.viewmodel.EmployeePerformanceVm;
@@ -70,6 +75,7 @@ public class EmployeeQuery {
     private final CampaignJpaRepository campaignJpaRepository;
 
     private final DelegationJpaRepository delegationJpaRepository;
+    private final EmployeeDepartureJpaRepository employeeDepartureJpaRepository;
 
     private final JobJpaRepository jobJpaRepository;
 
@@ -90,7 +96,8 @@ public class EmployeeQuery {
                          JobJpaRepository jobJpaRepository,
                          ScoreRangeJpaRepository scoreRangeJpaRepository,
                          DisputesJpaRepository disputesJpaRepository,
-                         DerogationJpaRepository derogationJpaRepository) {
+                         DerogationJpaRepository derogationJpaRepository,
+                         EmployeeDepartureJpaRepository employeeDepartureJpaRepository) {
         this.employeeJpaRepository = employeeJpaRepository;
         this.scorecardJpaRepository = scorecardJpaRepository;
         this.customAuthenticationManager = customAuthenticationManager;
@@ -100,6 +107,7 @@ public class EmployeeQuery {
         this.scoreRangeJpaRepository = scoreRangeJpaRepository;
         this.disputesJpaRepository = disputesJpaRepository;
         this.derogationJpaRepository = derogationJpaRepository;
+        this.employeeDepartureJpaRepository = employeeDepartureJpaRepository;
     }
 
     public Optional<EmployeeVm> employeeDetail(UUID id) {
@@ -112,6 +120,23 @@ public class EmployeeQuery {
             }
             return createEmployeeVm(employee, job.orElse(null), organization);
         });
+    }
+
+    /** Employes desactives (supprimes) : leur poste a ete libere au depart. */
+    public List<EmployeeVm> deactivatedEmployees() {
+        return employeeJpaRepository.findAllByDeletedTrueOrderByLastnameAscFirstnameAsc().stream()
+                .map(employee -> createEmployeeVm(employee, null, null))
+                .toList();
+    }
+
+    /** Fiche de l'agent connecte : l'en-tete y relit son nom, que le jeton fige a la connexion. */
+    public Optional<EmployeeVm> currentEmployee() {
+        var currentUser = customAuthenticationManager.getCurrentUser();
+        if (currentUser == null || currentUser.isEmpty()) {
+            throw new InfrastructureException("Cet utilisateur n'existe pas");
+        }
+        return employeeJpaRepository.findByEmailAndDeletedFalse(currentUser)
+                .flatMap(employee -> employeeDetail(employee.getId()));
     }
 
     private OrganizationEntity findChiefOrganization(OrganizationEntity organization) {
@@ -200,7 +225,7 @@ public class EmployeeQuery {
                     LOGGER.info("Aucune campagne n'est fermée");
                 }
 
-                var findCampaign = campaignJpaRepository.findFirstByStatusCode("1");
+                var findCampaign = campaignJpaRepository.findFirstByStatusCodeAndDeletedFalse("1");
                 if (findCampaign.isPresent()) {
                     CampaignEntity campaign = findCampaign.get();
                     // Check profile
@@ -217,39 +242,28 @@ public class EmployeeQuery {
                         Integer accessLevel = currentEmployee.getAccessLevel();
                         int level = Objects.requireNonNullElse(accessLevel, 0);
                         try {
-                            List<String> codes;
-                            switch (level) {
-                                case 1 -> {
-                                    codes = List.of("SD", "DR");
-                                    var findScorecards = scorecardJpaRepository.findAllScorecardWithCampaignAndGrade(codes, campaign.getId());
-                                    if (!findScorecards.isEmpty()) {
-                                        findScorecards.forEach(scorecard -> employeeListVms.add(getEmployeePerformanceVm(scorecard)));
-                                        return Optional.of(deduplicateByEmployee(employeeListVms));
-                                    }
-                                }
-                                case 2 -> {
-                                    codes = List.of("D", "DA", "SD", "DR");
-                                    var findScorecards = scorecardJpaRepository.findAllScorecardWithCampaignAndGrade(codes, campaign.getId());
-                                    findScorecards.forEach(scorecard -> employeeListVms.add(getEmployeePerformanceVm(scorecard)));
-                                    return Optional.of(deduplicateByEmployee(employeeListVms));
-                                }
-                                case 3 -> {
-                                    codes = List.of("DC", "D", "DA", "SD", "DR");
-                                    var findScorecards = scorecardJpaRepository.findAllScorecardWithCampaignAndGrade(codes, campaign.getId());
-                                    if (!findScorecards.isEmpty()) {
-                                        findScorecards.forEach(scorecard -> employeeListVms.add(getEmployeePerformanceVm(scorecard)));
-                                        return Optional.of(deduplicateByEmployee(employeeListVms));
-                                    }
-                                }
-                                case 4 -> {
-                                    var findScorecards = scorecardJpaRepository.findByDeletedFalseAndCampaignId(campaign.getId());
-                                    LOGGER.info("Scorecards: {}", findScorecards.size());
-                                    findScorecards.forEach(scorecard -> employeeListVms.add(getEmployeePerformanceVm(scorecard)));
-                                    return Optional.of(deduplicateByEmployee(employeeListVms));
-                                }
-                                default ->
-                                        throw new InfrastructureException("Vous n'êtes pas autorisé à effectué cette action");
-                            }
+                            // Le niveau d'acces d'un gestionnaire RH designe
+                            // jusqu'ou il remonte la hierarchie. On le traduit
+                            // en un RANG MINIMAL plutot qu'en une liste de
+                            // codes de grade : la liste oubliait « AS », au
+                            // meme rang 6 que « SD » et « DR », et aurait
+                            // oublie de meme tout grade cree par la suite.
+                            //
+                            //   rang 0 Directeur General ... rang 6 SD, DR, AS
+                            //
+                            // Un rang plus grand designe une fonction plus
+                            // subalterne : « rang >= 6 » est donc le bas de la
+                            // hierarchie, et chaque niveau elargit vers le haut.
+                            Integer minimumRank = minimumGradeRankFor(level);
+
+                            var findScorecards = minimumRank == null
+                                    ? scorecardJpaRepository.findByDeletedFalseAndCampaignId(campaign.getId())
+                                    : scorecardJpaRepository.findAllScorecardWithCampaignAndMinGradeRank(minimumRank, campaign.getId());
+                            LOGGER.info("Scorecards visibles au niveau {} : {}", level, findScorecards.size());
+                            // Le RH consulte l'historique des delegations de
+                            // toutes les fiches qu'il gere.
+                            findScorecards.forEach(scorecard -> employeeListVms.add(getEmployeePerformanceVm(scorecard, true)));
+                            return Optional.of(deduplicateByEmployee(employeeListVms));
                         } catch (InfrastructureException ex) {
                             throw new InfrastructureException("Vous n'êtes pas autorisé à effectué cette action");
                         }
@@ -260,6 +274,29 @@ public class EmployeeQuery {
                         }
                     }
                 }
+
+                // Une fiche n'apparait qu'une fois.
+                //
+                // La liste s'assemble en deux temps : les fiches sous derogation,
+                // puis toutes les fiches de l'agent — qui incluent les memes. Une
+                // derogation accordee faisait donc apparaitre une seconde carte
+                // identique. On garde la premiere occurrence de chaque fiche.
+                // (Pas `deduplicateByEmployee` : il ne garderait qu'UNE fiche par
+                // agent, toutes campagnes confondues.)
+                java.util.Set<UUID> seenScorecards = new java.util.HashSet<>();
+                employeeListVms.removeIf(vm -> !seenScorecards.add(vm.scorecardId()));
+
+                // De la campagne la plus recente a la plus ancienne.
+                //
+                // Aucun ordre n'etait impose : la base rendait les lignes comme
+                // elle les trouvait, et deux agents voyaient donc leurs cartes
+                // dans un ordre different, sans qu'aucun des deux ne soit « le
+                // bon ». S'y ajoutaient les fiches sous derogation, inserees en
+                // tete quelle que soit leur date.
+                employeeListVms.sort(
+                        Comparator.comparing(EmployeePerformanceVm::start_campaign,
+                                Comparator.nullsLast(Comparator.reverseOrder())));
+
                 return Optional.of(employeeListVms);
             }
             return Optional.empty();
@@ -294,15 +331,18 @@ public class EmployeeQuery {
                         if (isRh) {
                             int accessLevel = currentEmployee.getAccessLevel() == null ? 0 : currentEmployee.getAccessLevel();
                             try {
-                                List<String> codes = getStrings(accessLevel);
-                                findScorecards = scorecardJpaRepository.findAllScorecardWithCampaignAndGrade(codes, findCampaign.get().getId());
+                                Integer minimumRank = minimumGradeRankFor(accessLevel);
+                                findScorecards = minimumRank == null
+                                        ? scorecardJpaRepository.findByDeletedFalseAndCampaignId(findCampaign.get().getId())
+                                        : scorecardJpaRepository.findAllScorecardWithCampaignAndMinGradeRank(minimumRank, findCampaign.get().getId());
                             } catch (InfrastructureException ex) {
                                 throw new InfrastructureException("Vous n'êtes pas autorisé à effectué cette action");
                             }
                         } else {
                             findScorecards = scorecardJpaRepository.findAllByDeletedFalseAndAssessedIdAndCampaignStatusNameNot(currentEmployee.getId(), "notStarted");
                         }
-                        employeeListVms = findScorecards.stream().map(this::getEmployeePerformanceVm).collect(Collectors.toList());
+                        final boolean withDelegationHistory = isRh;
+                        employeeListVms = findScorecards.stream().map(scorecard -> getEmployeePerformanceVm(scorecard, withDelegationHistory)).collect(Collectors.toList());
                         return Optional.of(deduplicateByEmployee(employeeListVms));
                     }
                 }
@@ -314,17 +354,29 @@ public class EmployeeQuery {
         }
     }
 
-    @NotNull
-    private static List<String> getStrings(int level) {
-        List<String> codes;
-        switch (level) {
-            case 1 -> codes = List.of("SD", "DR");
-            case 2 -> codes = List.of("D", "DA", "SD", "DR");
-            case 3 -> codes = List.of("DC", "D", "DA", "SD", "DR");
-            case 4 -> codes = List.of("DGA", "CE", "DC", "D", "DA", "SD", "DR");
+    /**
+     * Rang minimal des fiches qu'un niveau d'acces RH laisse consulter, ou
+     * `null` quand le niveau ne pose aucune condition de grade.
+     *
+     * <p>Un rang plus grand designe une fonction plus subalterne — rang 0 pour
+     * le Directeur General, rang 6 pour les Sous-Directeurs, Directeurs
+     * Regionaux et Assistants. Chaque niveau elargit donc vers le haut de la
+     * hierarchie.</p>
+     *
+     * <p>Les niveaux etaient auparavant traduits en listes de codes de grade
+     * ecrites a la main. Elles oubliaient « AS », au meme rang que « SD » et
+     * « DR » : l'unique Assistant de l'entreprise n'apparaissait sur aucune
+     * campagne precedente, pas meme au niveau 4. Partir du rang supprime la
+     * liste a tenir, et tout grade cree ensuite y tombe de lui-meme.</p>
+     */
+    private static Integer minimumGradeRankFor(int level) {
+        return switch (level) {
+            case 1 -> 6;    // Sous-Directeurs, Directeurs Regionaux, Assistants
+            case 2 -> 4;    // ... et Directeurs, Directeurs Adjoints
+            case 3 -> 3;    // ... et Directeurs Centraux
+            case 4 -> null; // toute la campagne, sans condition de grade
             default -> throw new InfrastructureException("Vous n'êtes pas autorisé à effectué cette action");
-        }
-        return codes;
+        };
     }
 
     /**
@@ -359,10 +411,21 @@ public class EmployeeQuery {
                     }
                 });
 
-        // Fiches confiees par delegation. Le doublon est possible quand une
-        // delegation porte sur une fiche deja designee : on ne l'ajoute qu'une
-        // fois, sans quoi elle s'afficherait deux fois a l'ecran.
+        // Fiches confiees a l'appelant par delegation. Le doublon est possible
+        // quand une delegation porte sur une fiche deja designee : on ne
+        // l'ajoute qu'une fois, sans quoi elle s'afficherait deux fois.
         getUUIDToRemoveList(campaignId, employeeId).forEach(delegatedId -> {
+            if (!assessedIds.contains(delegatedId)) {
+                assessedIds.add(delegatedId);
+            }
+        });
+
+        // Fiches que l'appelant a DELEGUEES a quelqu'un d'autre. Deleguer
+        // deplace `manager_id` vers le relais : la fiche quittait donc la liste
+        // de celui qui l'avait confiee, qui ne pouvait plus ni la consulter ni
+        // annuler sa delegation. Elle lui reste visible, marquee « Déléguée »,
+        // la notation revenant au seul relais.
+        currentEmployeeDelegationIds(campaignId, employeeId).forEach(delegatedId -> {
             if (!assessedIds.contains(delegatedId)) {
                 assessedIds.add(delegatedId);
             }
@@ -396,7 +459,9 @@ public class EmployeeQuery {
             }
 
             Optional<ScorecardEntity> scorecard = getScorecard(delegation.getCampaign().getId(), job.getEmployee().getId());
-            return scorecard.map(value -> getEmployee(value, job, employeeId)).orElse(null);
+            return scorecard
+                    .map(value -> getEmployee(value, job, employeeId).asDerogation(delegation.getExpiredAt()))
+                    .orElse(null);
         }).filter(Objects::nonNull).toList();
     }
 
@@ -411,7 +476,7 @@ public class EmployeeQuery {
             if (findEmployee.isPresent()) {
                 employeeListVmList.addAll(getDerogatedEmployeeList(findEmployee.get().getId()));
                 LOGGER.info("Employee list size : {}", employeeListVmList);
-                var findCampaign = campaignJpaRepository.findFirstByStatusCode("1");
+                var findCampaign = campaignJpaRepository.findFirstByStatusCodeAndDeletedFalse("1");
                 findCampaign.ifPresent(campaignEntity -> employeeListVmList.addAll(getEmployeeListVms(campaignEntity.getId(), findEmployee.get().getId(), findEmployee.get().getId())));
                 LOGGER.info("Employee list : {}", employeeListVmList);
             }
@@ -535,6 +600,121 @@ public class EmployeeQuery {
             .collect(Collectors.toList());
     }
 
+    /**
+     * Historique des delegations d'une fiche, la plus recente d'abord.
+     *
+     * <p>Les delegations levees sont conservees : `state` dit ce qu'elle est
+     * devenue — en cours, annulee par l'evaluateur ou rejetee par le relais —
+     * et `removal_reason` dit pourquoi. C'est l'auteur de la levee qui
+     * distingue l'annulation du rejet, inutile donc de stocker le geste.</p>
+     *
+     * <p>Y ont acces les parties prenantes — celui qui a confie la fiche et
+     * celui qui l'a recue — et les gestionnaires RH, qui supervisent toutes
+     * les delegations. L'evalue, lui, n'y a pas acces.</p>
+     */
+    public List<DelegationHistoryVm> delegationHistory(UUID employeeId, UUID campaignId) {
+        var currentUser = customAuthenticationManager.getCurrentUser();
+        if (currentUser == null || currentUser.isEmpty()) {
+            throw new InfrastructureException("Cet utilisateur n'existe pas");
+        }
+
+        var findEmployee = employeeJpaRepository.findByEmailAndDeletedFalse(currentUser);
+        if (findEmployee.isEmpty()) {
+            throw new InfrastructureException("Cet utilisateur n'existe pas");
+        }
+
+        UUID callerId = findEmployee.get().getId();
+        List<DelegationEntity> delegations = delegationJpaRepository
+                .findByEmployeeIdAndCampaignIdOrderByCreatedDesc(employeeId, campaignId);
+
+        String callerProfile = findEmployee.get().getProfile() == null ? "" : findEmployee.get().getProfile().getCode();
+        boolean isHumanResources = "RH".equals(callerProfile) || "RHU".equals(callerProfile);
+
+        if (!isHumanResources && delegations.stream().noneMatch(delegation -> isPartyTo(delegation, callerId))) {
+            throw new InfrastructureException("Vous n'êtes pas concerné par les délégations de cette fiche");
+        }
+
+        return delegations.stream().map(this::toDelegationHistoryVm).toList();
+    }
+
+    /** L'appelant a-t-il confie ou recu cette delegation ? */
+    private boolean isPartyTo(DelegationEntity delegation, UUID callerId) {
+        boolean isGiver = delegation.getGiver() != null && delegation.getGiver().getId().equals(callerId);
+        boolean isReceiver = delegation.getReceiver() != null && delegation.getReceiver().getId().equals(callerId);
+        return isGiver || isReceiver;
+    }
+
+    /**
+     * L'appelant a-t-il accorde ou recu une delegation sur cette fiche ?
+     *
+     * <p>Les delegations LEVEES comptent : c'est justement apres coup qu'on
+     * veut relire pourquoi une fiche a change de mains. `is_delegate`, lui, ne
+     * vaut que pour une delegation en cours.</p>
+     */
+    private boolean hasDelegationHistory(UUID campaignId, UUID assessedId, UUID callerId) {
+        return delegationJpaRepository
+                .findByEmployeeIdAndCampaignIdOrderByCreatedDesc(assessedId, campaignId)
+                .stream()
+                .anyMatch(delegation -> isPartyTo(delegation, callerId));
+    }
+
+    private DelegationHistoryVm toDelegationHistoryVm(DelegationEntity delegation) {
+        EmployeeEntity assessed = delegation.getEmployee();
+        EmployeeEntity giver = delegation.getGiver();
+        EmployeeEntity receiver = delegation.getReceiver();
+        EmployeeEntity removedBy = delegation.getRemovedBy();
+
+        // La fiche de l'evalue, pour savoir si le relais a fait son office.
+        ScorecardEntity scorecard = delegation.getCampaign() == null || assessed == null
+                ? null
+                : getScorecard(delegation.getCampaign().getId(), assessed.getId()).orElse(null);
+        LocalDateTime evaluatedAt = scorecard == null ? null : scorecard.getEvaluated_at();
+
+        String state;
+        if (!delegation.isDeleted()) {
+            // Une delegation active dont la fiche est notee a rempli son
+            // office : l'annoncer « en cours » laissait croire qu'il restait
+            // quelque chose a faire, a cote d'une note deja attribuee.
+            state = evaluatedAt == null ? "active" : "honoured";
+        } else if (removedBy == null) {
+            // Delegations levees avant que le motif ne soit enregistre.
+            state = "removed";
+        } else if (giver != null && removedBy.getId().equals(giver.getId())) {
+            state = "cancelled";
+        } else if (receiver != null && removedBy.getId().equals(receiver.getId())) {
+            state = "rejected";
+        } else {
+            state = "removed";
+        }
+
+        JobEntity job = assessed == null ? null : jobJpaRepository
+                .findFirstByEmployeeIdAndDeletedFalseOrderByCreatedDesc(assessed.getId())
+                .orElse(null);
+
+        return new DelegationHistoryVm(
+                delegation.getId(),
+                fullName(assessed),
+                assessed == null ? null : assessed.getEmployeeNumber(),
+                job == null ? null : job.getTitle(),
+                fullName(giver),
+                fullName(receiver),
+                delegation.getReason(),
+                state,
+                delegation.getRemovalReason(),
+                fullName(removedBy),
+                delegation.getCreated(),
+                delegation.isDeleted() ? delegation.getLastModified() : null,
+                evaluatedAt
+        );
+    }
+
+    private String fullName(EmployeeEntity employee) {
+        if (employee == null) {
+            return null;
+        }
+        return (employee.getLastname() + " " + employee.getFirstname()).trim();
+    }
+
     public List<EmployeeVm> retrieveAllEmployeeWithHighGrade(UUID employeeId) {
         var employee = employeeJpaRepository.findById(employeeId);
         if (employee.isPresent()) {
@@ -543,7 +723,20 @@ public class EmployeeQuery {
                 return new ArrayList<>();
             } else {
                 var grade = findEmployeeJob.getGrade();
-                return this.jobJpaRepository.findByJobGradeRankLessThan(grade.getRank()).stream().map(e -> {
+                if (grade == null || grade.getRank() == null) {
+                    return new ArrayList<EmployeeVm>();
+                }
+                // L'evaluateur actuel de la fiche (campagne en cours) n'est pas
+                // un relais possible : il la note deja.
+                UUID currentManagerId = campaignJpaRepository.findFirstByStatusCodeAndDeletedFalse("1")
+                        .flatMap(campaign -> scorecardJpaRepository
+                                .findFirstByDeletedFalseAndAssessedIdAndCampaignId(employeeId, campaign.getId()))
+                        .map(scorecard -> scorecard.getManager() == null ? null : scorecard.getManager().getId())
+                        .orElse(null);
+                return this.jobJpaRepository.findByJobGradeRankLessThan(grade.getRank(), employeeId).stream()
+                        .filter(e -> currentManagerId == null || e.getEmployee() == null
+                                || !currentManagerId.equals(e.getEmployee().getId()))
+                        .map(e -> {
                     OrganizationEntity organization = e.getOrganization();
 
                     if (organization != null) {
@@ -558,6 +751,74 @@ public class EmployeeQuery {
         return new ArrayList<>();
     }
 
+    /**
+     * Les fiches de l'agent connecte, ou il est l'evalue, en lecture seule.
+     *
+     * Sert aussi aux comptes desactives : leurs fiches ont ete archivees au
+     * depart, elles sont donc reprises ici. Une seule fiche par campagne — la
+     * fiche active s'il y en a une, sinon la derniere archivee.
+     */
+    public List<EmployeePerformanceVm> myScorecards() {
+        var currentUser = customAuthenticationManager.getCurrentUser();
+        if (currentUser == null || currentUser.isEmpty()) {
+            throw new InfrastructureException("Cet utilisateur n'existe pas");
+        }
+        var employee = employeeJpaRepository.findByEmailAndDeletedFalse(currentUser)
+                .or(() -> employeeJpaRepository.findFirstByEmailAndDeletedTrueOrderByCreatedDesc(currentUser));
+        if (employee.isEmpty()) {
+            return new ArrayList<>();
+        }
+        // Sans poste (compte desactive, ou reactive sans poste), l'agent ne voit
+        // pas les campagnes ouvertes apres son depart : sa fiche n'y sera pas
+        // notee. Elle reparait quand il reintegre un poste, dans « Evaluation ».
+        boolean withoutJob = employee.get().isDeleted()
+                || jobJpaRepository.findFirstByEmployeeIdAndDeletedFalseOrderByCreatedDesc(employee.get().getId()).isEmpty();
+        java.util.Date departedAt = withoutJob
+                ? employeeDepartureJpaRepository.findFirstByEmployeeIdOrderByCreatedDesc(employee.get().getId())
+                        .map(departure -> java.util.Date.from(departure.getCreated()))
+                        .orElse(null)
+                : null;
+        Map<UUID, ScorecardEntity> byCampaign = new LinkedHashMap<>();
+        for (ScorecardEntity scorecard : scorecardJpaRepository.findAllByAssessedIdOrderByCreatedDesc(employee.get().getId())) {
+            var campaign = scorecard.getCampaign();
+            if (campaign == null || campaign.isDeleted()) {
+                continue;
+            }
+            // Campagne pas encore demarree : l'agent ne connait pas les campagnes prevues.
+            if (campaign.getStatus() == null || "0".equals(campaign.getStatus().getCode())) {
+                continue;
+            }
+            if (departedAt != null && campaign.getStartDate() != null && campaign.getStartDate().after(departedAt)) {
+                continue;
+            }
+            UUID campaignId = scorecard.getCampaign().getId();
+            ScorecardEntity kept = byCampaign.get(campaignId);
+            if (kept == null || (kept.isDeleted() && !scorecard.isDeleted())) {
+                byCampaign.put(campaignId, scorecard);
+            }
+        }
+        return byCampaign.values().stream()
+                .sorted(Comparator.comparing((ScorecardEntity s) -> s.getCampaign().getEndDate(),
+                        Comparator.nullsLast(Comparator.reverseOrder())))
+                .map(scorecard -> getEmployeePerformanceVm(scorecard, false))
+                .toList();
+    }
+
+    /**
+     * Le contenu d'une fiche de l'agent connecte, en lecture seule. Refuse
+     * toute fiche dont il n'est pas l'evalue ; ne depend pas de son poste.
+     */
+    public Object myScorecardDetails(UUID scorecardId) {
+        var currentUser = customAuthenticationManager.getCurrentUser();
+        var employee = employeeJpaRepository.findByEmailAndDeletedFalse(currentUser)
+                .or(() -> employeeJpaRepository.findFirstByEmailAndDeletedTrueOrderByCreatedDesc(currentUser))
+                .orElseThrow(() -> new InfrastructureException("Cet utilisateur n'existe pas"));
+        var scorecard = scorecardJpaRepository.findById(scorecardId)
+                .filter(s -> s.getAssessed() != null && s.getAssessed().getId().equals(employee.getId()))
+                .orElseThrow(() -> new InfrastructureException("Cette fiche n'est pas la vôtre"));
+        return scorecard.getManagerTemplate() != null ? scorecard.getManagerTemplate() : scorecard.getExpertTemplate();
+    }
+
     public List<EvaluationVm> lastYearEvaluationStatistics(UUID id) {
         var currentUser = customAuthenticationManager.getCurrentUser();
         if (currentUser == null || currentUser.isEmpty()) {
@@ -567,7 +828,7 @@ public class EmployeeQuery {
         Optional<EmployeeEntity> findEmployee = employeeJpaRepository.findById(id);
         if (findEmployee.isPresent()) {
             List<EvaluationVm> evaluationVmList = new ArrayList<>();
-            var lastScorecards = scorecardJpaRepository.findFirst3ByAssessedIdOrderByCampaignEndDateDesc(id);
+            var lastScorecards = scorecardJpaRepository.findFirst3ByDeletedFalseAndAssessedIdOrderByCampaignEndDateDesc(id);
             if (!lastScorecards.isEmpty()) {
                 lastScorecards.forEach(scorecard -> {
                     Calendar cal = Calendar.getInstance();
@@ -638,15 +899,26 @@ public class EmployeeQuery {
         UUID callerId = findEmployee.get().getId();
 
         // Fiches que l'appelant a deleguees a quelqu'un d'autre : elles restent
-        // dans sa liste, signalees par `is_delegate`.
+        // dans sa liste, signalees par `is_delegate`. Deleguer deplace
+        // `manager_id` vers le relais, si bien que la requete par evaluateur ne
+        // les remonte plus : il faut les rechercher par la delegation.
         List<DelegationEntity> givenDelegations = delegationJpaRepository
                 .findByCampaignIdAndGiverIdAndDeletedFalse(findCampaign.get().getId(), callerId);
         List<UUID> delegatedAssessedIds = givenDelegations.stream()
                 .map(delegation -> delegation.getEmployee().getId())
                 .toList();
 
-        List<ScorecardEntity> scorecards = scorecardJpaRepository
-                .findAllByDeletedFalseAndManagerIdAndCampaignId(callerId, campaignId);
+        List<ScorecardEntity> scorecards = new ArrayList<>(scorecardJpaRepository
+                .findAllByDeletedFalseAndManagerIdAndCampaignId(callerId, campaignId));
+
+        List<UUID> alreadyListed = scorecards.stream()
+                .filter(scorecard -> scorecard.getAssessed() != null)
+                .map(scorecard -> scorecard.getAssessed().getId())
+                .collect(Collectors.toList());
+
+        delegatedAssessedIds.stream()
+                .filter(assessedId -> !alreadyListed.contains(assessedId))
+                .forEach(assessedId -> getScorecard(campaignId, assessedId).ifPresent(scorecards::add));
 
         LOGGER.info("Collaborators found: {}", scorecards.size());
 
@@ -676,7 +948,10 @@ public class EmployeeQuery {
                             scorecard.getExpertTemplate() == null
                                     ? scorecard.getManagerTemplate().note()
                                     : scorecard.getExpertTemplate().note(),
-                            scorecard.getCampaign().getName()
+                            scorecard.getCampaign().getName(),
+                            hasDelegationHistory(campaignId, scorecard.getAssessed().getId(), callerId),
+                            false,
+                            null
                     );
                 })
                 .collect(Collectors.toList());
@@ -764,10 +1039,20 @@ public class EmployeeQuery {
     }
 
     private EmployeePerformanceVm getEmployeePerformanceVm(ScorecardEntity scorecard) {
+        return getEmployeePerformanceVm(scorecard, false);
+    }
+
+    private EmployeePerformanceVm getEmployeePerformanceVm(ScorecardEntity scorecard, boolean withDelegationHistory) {
         JobEntity findEmployeeJob = jobJpaRepository.findFirstByEmployeeIdAndDeletedFalseOrderByCreatedDesc(scorecard.getAssessed().getId()).orElse(null);
+        // La delegation en cours : le menu de la fiche ne doit pas proposer de
+        // deleguer une fiche deja confiee, ce que le serveur refuserait.
+        DelegationEntity activeDelegation = delegationJpaRepository
+                .findByEmployeeIdAndCampaignIdAndDeletedFalse(scorecard.getAssessed().getId(), scorecard.getCampaign().getId())
+                .orElse(null);
         return new EmployeePerformanceVm(
                 scorecard.getId(),
                 scorecard.getCampaign().getName(),
+                scorecard.getCampaign().getId(),
                 scorecard.getManager() == null ? null :
                         scorecard.getManager().getFirstname(),
                 scorecard.getAssessed().getLastname(),
@@ -797,8 +1082,34 @@ public class EmployeeQuery {
                         findEmployeeJob.getGrade().getName() :
                         scorecard.getJob().getGrade(),
                 checkIfEmployeeCanBeEvaluated(scorecard.getCampaign().getId(), scorecard.getAssessed().getId()),
-                checkIfScorecardCanBeDerogate(scorecard.getCampaign().getId(), scorecard.getAssessed().getId())
+                checkIfScorecardCanBeDerogate(scorecard.getCampaign().getId(), scorecard.getAssessed().getId()),
+                activeDerogationUntil(scorecard) != null,
+                activeDerogationUntil(scorecard),
+                withDelegationHistory && !delegationJpaRepository
+                        .findByEmployeeIdAndCampaignIdOrderByCreatedDesc(
+                                scorecard.getAssessed().getId(), scorecard.getCampaign().getId())
+                        .isEmpty(),
+                activeDelegation != null,
+                activeDelegation == null || activeDelegation.getGiver() == null ? null : activeDelegation.getGiver().getId()
         );
+    }
+
+    /**
+     * Date de fin de la derogation encore active sur cette fiche, ou null.
+     * Affichee a la RH a cote de la fiche, comme chez l'evaluateur.
+     */
+    private java.time.LocalDate activeDerogationUntil(ScorecardEntity scorecard) {
+        if (scorecard.getCampaign() == null || scorecard.getAssessed() == null) {
+            return null;
+        }
+        return derogationJpaRepository
+                .findByEmployeeIdAndCampaignId(scorecard.getAssessed().getId(), scorecard.getCampaign().getId())
+                .stream()
+                .filter(derogation -> !derogation.isDeleted())
+                .map(DerogationEntity::getExpiredAt)
+                .filter(java.util.Objects::nonNull)
+                .max(java.util.Comparator.naturalOrder())
+                .orElse(null);
     }
 
     private List<DisputeOnlyVm> getDisputes(UUID scorecardId) {
@@ -815,18 +1126,34 @@ public class EmployeeQuery {
                         .filter(x -> x.getEmployee().getId().equals(employeeId))
                         .findFirst()
                         .map(elt -> elt.getGiver().getId()).orElse(null) :
+                // Deleguee par l'agent ou en son nom : elle compte comme la
+                // sienne (il peut la consulter et l'annuler).
                 delegationGiveByCurrentUser.stream()
                         .filter(x -> x.getEmployee().getId().equals(employeeId))
                         .findFirst()
-                        .map(elt -> elt.getGiver().getId()).orElse(null);
+                        .map(elt -> currentUser).orElse(null);
     }
 
     private List<DelegationEntity> getDelegationList(UUID campaignId, UUID employeeId) {
         return delegationJpaRepository.findByCampaignIdAndReceiverIdAndDeletedFalse(campaignId, employeeId);
     }
 
+    /**
+     * Delegations dont l'agent est a l'origine : celles qu'il a accordees, et
+     * celles que le RH a accordees en son nom sur ses fiches. Sans ces
+     * dernieres, une fiche deleguee par le RH disparaissait de la liste de
+     * son evaluateur.
+     */
     private List<DelegationEntity> getDelegationGiveByCurrentUser(UUID campaignId, UUID employeeId) {
-        return delegationJpaRepository.findByCampaignIdAndGiverIdAndDeletedFalse(campaignId, employeeId);
+        List<DelegationEntity> given = new ArrayList<>(
+                delegationJpaRepository.findByCampaignIdAndGiverIdAndDeletedFalse(campaignId, employeeId));
+        delegationJpaRepository.findByCampaignIdAndPreviousManagerIdAndDeletedFalse(campaignId, employeeId)
+                .forEach(delegation -> {
+                    if (given.stream().noneMatch(e -> e.getId().equals(delegation.getId()))) {
+                        given.add(delegation);
+                    }
+                });
+        return given;
     }
 
     private List<UUID> getUUIDToRemoveList(UUID campaignId, UUID employeeId) {
@@ -891,7 +1218,10 @@ public class EmployeeQuery {
                 getDisputes(scorecard.getId()),
                 getDelegateBy(scorecard.getCampaign().getId(), employee.getId(), currentUser),
                 scorecard.getExpertTemplate() == null ? scorecard.getManagerTemplate().note() : scorecard.getExpertTemplate().note(),
-                scorecard.getCampaign().getName()
+                scorecard.getCampaign().getName(),
+                hasDelegationHistory(scorecard.getCampaign().getId(), employee.getId(), currentUser),
+                false,
+                null
         );
     }
 

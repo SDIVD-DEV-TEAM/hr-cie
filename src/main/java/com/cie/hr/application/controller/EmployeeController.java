@@ -7,6 +7,7 @@ import com.cie.hr.domain.usecase.DisputesUseCases;
 import com.cie.hr.domain.usecase.EmployeeUseCases;
 import com.cie.hr.domain.usecase.ScorecardUseCases;
 import com.cie.hr.infrastructure.service.query.DisputesQuery;
+import com.cie.hr.infrastructure.service.DerogationRequestService;
 import com.cie.hr.infrastructure.service.query.EmployeeQuery;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
@@ -20,6 +21,7 @@ import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
 import java.io.IOException;
+import java.time.LocalDate;
 import java.util.UUID;
 
 /**
@@ -41,15 +43,18 @@ public class EmployeeController {
     private final DisputesUseCases disputesUseCases;
     private final DisputesQuery disputesQuery;
     private final HandleRequestResponse handleRequestResponse;
+    private final DerogationRequestService derogationRequestService;
     private final Logger LOGGER = LoggerFactory.getLogger(getClass());
 
-    public EmployeeController(EmployeeUseCases employeeUseCases, ScorecardUseCases scorecardUseCases, EmployeeQuery employeeQuery, DisputesUseCases disputesUseCases, DisputesQuery disputesQuery, HandleRequestResponse handleRequestResponse) {
+    public EmployeeController(EmployeeUseCases employeeUseCases, ScorecardUseCases scorecardUseCases, EmployeeQuery employeeQuery, DisputesUseCases disputesUseCases, DisputesQuery disputesQuery, HandleRequestResponse handleRequestResponse,
+                              DerogationRequestService derogationRequestService) {
         this.employeeUseCases = employeeUseCases;
         this.scorecardUseCases = scorecardUseCases;
         this.employeeQuery = employeeQuery;
         this.disputesUseCases = disputesUseCases;
         this.disputesQuery = disputesQuery;
         this.handleRequestResponse = handleRequestResponse;
+        this.derogationRequestService = derogationRequestService;
     }
 
     record messageCommand(String subject, String message, boolean isRejected) {
@@ -85,6 +90,30 @@ public class EmployeeController {
             var updateEmployee = updateEmployeeCommand.execute(employeeUseCases);
             return employeeQuery.employeeDetail(updateEmployee.id());
         });
+    }
+
+    @GetMapping("/my-scorecards")
+    @Operation(description = "Fiches de l'agent connecte, archivees comprises (consultation seule)")
+    ResponseEntity<BaseResponseEntity<Object>> myScorecards() {
+        return handleRequestResponse.handleRequest(employeeQuery::myScorecards);
+    }
+
+    @GetMapping("/my-scorecards/{scorecardId}")
+    @Operation(description = "Contenu d'une fiche de l'agent connecte (consultation seule)")
+    ResponseEntity<BaseResponseEntity<Object>> myScorecardDetails(@PathVariable("scorecardId") UUID scorecardId) {
+        return handleRequestResponse.handleRequest(() -> employeeQuery.myScorecardDetails(scorecardId));
+    }
+
+    @GetMapping("/deactivated")
+    @Operation(description = "Employes desactives, a reactiver le cas echeant")
+    ResponseEntity<BaseResponseEntity<Object>> listDeactivatedEmployees() {
+        return handleRequestResponse.handleRequest(employeeQuery::deactivatedEmployees);
+    }
+
+    @GetMapping("/me")
+    @Operation(description = "Fiche de l'agent connecte")
+    ResponseEntity<BaseResponseEntity<Object>> currentEmployee() {
+        return handleRequestResponse.handleRequest(employeeQuery::currentEmployee);
     }
 
     @GetMapping("/without-jobs")
@@ -157,6 +186,52 @@ public class EmployeeController {
         return handleRequestResponse.handleRequest(employeeQuery::getEvaluationScorecards);
     }
 
+    record derogationRequestBody(String reason) {
+    }
+
+    record derogationRequestDecision(boolean accepted, String reason, LocalDate expiredAt) {
+    }
+
+    @PostMapping("/derogation-request/{campaignId}")
+    @Operation(description = "Un agent reste sans note demande une derogation sur sa fiche")
+    ResponseEntity<BaseResponseEntity<Object>> askForDerogation(
+            @PathVariable("campaignId") UUID campaignId,
+            @RequestBody derogationRequestBody body) {
+        return handleRequestResponse.handleRequest(
+                () -> derogationRequestService.create(campaignId, body.reason()));
+    }
+
+    @GetMapping("/derogation-request/mine")
+    @Operation(description = "Les demandes de derogation de l'appelant")
+    ResponseEntity<BaseResponseEntity<Object>> myDerogationRequests() {
+        return handleRequestResponse.handleRequest(derogationRequestService::mine);
+    }
+
+    @GetMapping("/derogation-request/campaign/{campaignId}")
+    @Operation(description = "Les demandes de derogation d'une campagne, pour instruction par la DRH")
+    ResponseEntity<BaseResponseEntity<Object>> campaignDerogationRequests(
+            @PathVariable("campaignId") UUID campaignId) {
+        return handleRequestResponse.handleRequest(
+                () -> derogationRequestService.ofCampaign(campaignId));
+    }
+
+    @PutMapping("/derogation-request/{requestId}")
+    @Operation(description = "La DRH accorde ou refuse une demande de derogation")
+    ResponseEntity<BaseResponseEntity<Object>> handleDerogationRequest(
+            @PathVariable("requestId") UUID requestId,
+            @RequestBody derogationRequestDecision decision) {
+        return handleRequestResponse.handleRequest(() -> derogationRequestService.handle(
+                requestId, decision.accepted(), decision.reason(), decision.expiredAt()));
+    }
+
+    @GetMapping("/delegation-history/{employeeId}/{campaignId}")
+    @Operation(description = "Historique des delegations d'une fiche, levees comprises")
+    ResponseEntity<BaseResponseEntity<Object>> retrieveDelegationHistory(
+            @PathVariable("employeeId") UUID employeeId,
+            @PathVariable("campaignId") UUID campaignId) {
+        return handleRequestResponse.handleRequest(() -> employeeQuery.delegationHistory(employeeId, campaignId));
+    }
+
     @GetMapping("/employee-with-high-grade/{employeeId}")
     ResponseEntity<BaseResponseEntity<Object>> retrieveEmployeesWithHighGrade(@PathVariable("employeeId") UUID employeeId) {
         return handleRequestResponse.handleRequest(() -> employeeQuery.retrieveAllEmployeeWithHighGrade(employeeId));
@@ -224,6 +299,19 @@ public class EmployeeController {
             ReCreatedScorecardCommand command = new ReCreatedScorecardCommand(employeeId, campaignId);
             LOGGER.info("ReCreatedScorecardCommand {}", command);
             return command.execute(scorecardUseCases);
+        });
+    }
+
+    @PatchMapping("/deactivate-employee/{employeeId}")
+    @Operation(description = "Desactive un employe (depart, retraite) : poste libere, fiches archivees")
+    ResponseEntity<BaseResponseEntity<Object>> deactivateEmployee(@PathVariable("employeeId") UUID employeeId) {
+        return handleRequestResponse.handleRequest(() -> {
+            try {
+                return new DeleteEmployeeCommand(employeeId).execute(employeeUseCases);
+            } catch (MessagingException | IOException e) {
+                LOGGER.error("An error occurred while processing the request", e);
+                return new ResponseEntity<>(new BaseResponseEntity<>(HttpStatus.INTERNAL_SERVER_ERROR.value(), "An error occurred while processing the request", true, null, e.getMessage()), HttpStatus.INTERNAL_SERVER_ERROR);
+            }
         });
     }
 

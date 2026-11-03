@@ -9,7 +9,7 @@ import java.util.UUID;
  * @created 21/09/2023
  * @project hr-cie
  */
-public record RemoveDelegationCommand(UUID campaignId, UUID employeeId, boolean remove) implements Command<EmployeeUseCases, Boolean>{
+public record RemoveDelegationCommand(UUID campaignId, UUID employeeId, boolean remove, String reason) implements Command<EmployeeUseCases, Boolean>{
     @Override
     public Boolean execute(EmployeeUseCases useCase) {
         return useCase.removeDelegation(this);

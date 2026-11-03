@@ -23,6 +23,7 @@ import com.cie.hr.common.event.StartCampaignEvent;
 import com.cie.hr.common.event.listeners.ScorecardEventListener;
 import com.cie.hr.common.event.listeners.SendCloseCampaignEmailEventListener;
 import com.cie.hr.common.security.service.LoginAttemptService;
+import com.cie.hr.common.utils.ScorecardManagerAssigner;
 import com.cie.hr.domain.entity.EmployeeDomain;
 import com.cie.hr.domain.entity.ScorecardDomain;
 import com.cie.hr.infrastructure.entity.CampaignEntity;
@@ -80,6 +81,7 @@ public class ScheduledTasks {
     private final LoginAttemptService loginAttemptService;
     private final ScorecardManagerTemplateJpaRepository scorecardManagerTemplateJpaRepository;
     private final ScorecardExpertTemplateJpaRepository scorecardExpertTemplateJpaRepository;
+    private final ScorecardManagerAssigner scorecardManagerAssigner;
 
     public ScheduledTasks(CampaignJpaRepository campaignJpaRepository,
                           ScorecardJpaRepository scorecardJpaRepository,
@@ -92,7 +94,8 @@ public class ScheduledTasks {
                           AsyncEmailBatchService asyncEmailBatchService,
                           LoginAttemptService loginAttemptService,
                           ScorecardManagerTemplateJpaRepository scorecardManagerTemplateJpaRepository,
-                          ScorecardExpertTemplateJpaRepository scorecardExpertTemplateJpaRepository) {
+                          ScorecardExpertTemplateJpaRepository scorecardExpertTemplateJpaRepository,
+                          ScorecardManagerAssigner scorecardManagerAssigner) {
         this.campaignJpaRepository = campaignJpaRepository;
         this.scorecardJpaRepository = scorecardJpaRepository;
         this.statusJpaRepository = statusJpaRepository;
@@ -106,27 +109,71 @@ public class ScheduledTasks {
         this.loginAttemptService = loginAttemptService;
         this.scorecardManagerTemplateJpaRepository = scorecardManagerTemplateJpaRepository;
         this.scorecardExpertTemplateJpaRepository = scorecardExpertTemplateJpaRepository;
+        this.scorecardManagerAssigner = scorecardManagerAssigner;
     }
 
-    // Scheduled cron every day at 00:00
-    @Scheduled(cron = "0 0 0 * * ?")
+    /**
+     * Expiration des derogations, toutes les trois heures et au demarrage.
+     *
+     * <p>Elle ne passait qu'a minuit, sans rattrapage : un serveur arrete ou
+     * en veille a cette heure-la laissait les derogations expirees ouvertes,
+     * leurs fiches modifiables et comptees dans le tableau de bord. Repasser
+     * dessus est sans effet : une derogation deja expiree n'est pas
+     * retraitee.</p>
+     */
+    @Scheduled(cron = "0 0 0,3,6,9,12,15,18,21 * * ?")
     public void scheduleTaskForDerogationStatusChanges() {
         LOGGER.info("Start scheduler Derogation");
         // All derogation with endDate >= Today
-        List<DerogationEntity> derogations = derogationJpaRepository.findAllByExpiredAtBefore(LocalDate.now());
+        List<DerogationEntity> derogations = derogationJpaRepository.findAllByExpiredAtBefore(LocalDate.now())
+                .stream().filter(derogation -> !derogation.isDeleted()).toList();
         if (!derogations.isEmpty()) {
+            Optional<StatusEntity> closed = statusJpaRepository.findByCode("2");
             derogations.forEach(derogation -> {
+                boolean wasActive = !derogation.isDeleted();
                 derogation.setDeleted(true);
                 derogationJpaRepository.save(derogation);
+
+                // La derogation avait rouvert la fiche ; son expiration la referme.
+                // La campagne est terminee : la fiche ne doit plus attendre ni
+                // note ni validation, qu'elle ait ete notee entre-temps ou non.
+                if (wasActive && closed.isPresent()
+                        && derogation.getEmployee() != null && derogation.getCampaign() != null) {
+                    scorecardJpaRepository
+                            .findByDeletedFalseAndAssessedIdAndCampaignId(
+                                    derogation.getEmployee().getId(), derogation.getCampaign().getId())
+                            .filter(scorecard -> scorecard.getStatus() == null
+                                    || !"2".equals(scorecard.getStatus().getCode()))
+                            .ifPresent(scorecard -> {
+                                scorecard.setStatus(closed.get());
+                                scorecard.setAutomaticClosed(true);
+                                scorecardJpaRepository.save(scorecard);
+                            });
+                }
             });
         }
     }
 
-    @Scheduled(cron = "0 30 7 * * ?")
+    /**
+     * Ouverture et cloture automatiques des campagnes, toutes les trois heures :
+     * 0h, 3h, 6h, 9h, 12h, 15h, 18h et 21h.
+     *
+     * <p>Cette tache ne passait qu'une fois par jour, a 7h30. Le serveur
+     * indisponible a cette minute precise — redemarrage, coupure, mise en
+     * production — perdait la transition pour vingt-quatre heures, rien ne la
+     * rattrapant. Huit passages par jour ramenent ce retard a trois heures au
+     * plus.</p>
+     *
+     * <p>Repasser dessus ne produit aucun doublon : chaque etape est
+     * conditionnee par le statut. L'ouverture ne vise que les campagnes « 0 »,
+     * qui passent en « 1 » et ne sont donc plus candidates ; la cloture ne vise
+     * que les « 1 ». Les courriels de demarrage ne partent qu'une fois.</p>
+     */
+    @Scheduled(cron = "0 0 0,3,6,9,12,15,18,21 * * ?")
     public void scheduleTaskForCampaignStatusChanges() {
         LOGGER.info("Start scheduler");
         // All campaign with endDate >= Today
-        Optional<CampaignEntity> campaignNotStartedEntity = campaignJpaRepository.findFirstByEndDateLessThanEqualAndStatusCodeNot(new Date(), "2");
+        Optional<CampaignEntity> campaignNotStartedEntity = campaignJpaRepository.findFirstByDeletedFalseAndEndDateLessThanEqualAndStatusCodeNot(new Date(), "2");
         if (campaignNotStartedEntity.isPresent()) {
             LOGGER.info("Find Campaign to close");
             var statusNotStartedEntity = statusJpaRepository.findByCode("2");
@@ -134,12 +181,9 @@ public class ScheduledTasks {
                 LOGGER.info("Find Closed Status");
                 campaignNotStartedEntity.get().setStatus(statusNotStartedEntity.get());
                 campaignJpaRepository.save(campaignNotStartedEntity.get());
+                closeScorecardsOf(campaignNotStartedEntity.get(), statusNotStartedEntity.get());
             }
         }
-
-        // open all campaign
-        Optional<CampaignEntity> campaignToOpen = campaignJpaRepository.findFirstByStartDateLessThanEqualAndStatusCodeOrderByStartDateDesc(new Date(), "0");
-        campaignToOpen.ifPresent(campaign -> campaignQuery.startCampaign(campaign.getId()));
 
         // close all campaign with endDate < Today
         var statusCloseEntity = statusJpaRepository.findByCode("2");
@@ -147,13 +191,15 @@ public class ScheduledTasks {
             LOGGER.info("Find Closed Status");
             var today = new Date();
             LOGGER.info("Date {}", today.toInstant().toString());
-            var campaignToClose = campaignJpaRepository.findByEndDateLessThanEqualAndStatusCode(today, "1").stream().peek(e -> e.setStatus(statusCloseEntity.get())).toList();
+            var campaignToClose = campaignJpaRepository.findByDeletedFalseAndEndDateLessThanEqualAndStatusCode(today, "1").stream().peek(e -> e.setStatus(statusCloseEntity.get())).toList();
             // if campaignToClose > 0 ==> send an email
             if (!campaignToClose.isEmpty()) {
                 campaignJpaRepository.saveAll(campaignToClose);
             } else {
                 LOGGER.info("No campaign to close");
             }
+
+            campaignToClose.forEach(campaign -> closeScorecardsOf(campaign, statusCloseEntity.get()));
 
             campaignToClose.forEach(campaign -> {
                 List<StartCampaignEvent> startCampaignEvents = new ArrayList<>();
@@ -169,6 +215,24 @@ public class ScheduledTasks {
                 }
             });
         }
+
+        // Ouvrir, une fois seulement les clotures faites.
+        //
+        // L'ouverture s'intercalait entre les deux etapes de cloture et ne
+        // regardait jamais s'il restait une campagne en cours : une campagne
+        // dont la fin avait ete repoussee par-dela le debut de la suivante
+        // laissait donc deux campagnes ouvertes. L'entreprise n'en mene qu'une
+        // a la fois ; la regle est desormais ecrite plutot que supposee de
+        // l'ordre des lignes.
+        Optional<CampaignEntity> stillRunning = campaignJpaRepository.findFirstByStatusCodeAndDeletedFalse("1");
+        if (stillRunning.isPresent()) {
+            LOGGER.info("Ouverture differee : la campagne « {} » est encore en cours jusqu'au {}",
+                    stillRunning.get().getName(), stillRunning.get().getEndDate());
+            return;
+        }
+
+        Optional<CampaignEntity> campaignToOpen = campaignJpaRepository.findFirstByDeletedFalseAndStartDateLessThanEqualAndStatusCodeOrderByStartDateDesc(new Date(), "0");
+        campaignToOpen.ifPresent(campaign -> campaignQuery.startCampaign(campaign.getId()));
     }
 
     @Scheduled(cron = "0 30 7 * * ?")
@@ -198,7 +262,7 @@ public class ScheduledTasks {
     @Scheduled(cron = "0 30 9 * * ?")
     public void scheduleTaskForScorecardNotEvaluated() {
         List<String> status = List.of("inProgress", "notStarted", "dispute");
-        var campaign = campaignJpaRepository.findFirstByStatusCode("1");
+        var campaign = campaignJpaRepository.findFirstByStatusCodeAndDeletedFalse("1");
         if (campaign.isPresent()) {
             Date endDate = campaign.get().getEndDate();
             Date today = new Date();
@@ -246,71 +310,24 @@ public class ScheduledTasks {
     }
 
     /**
-     * Scheduled task to update scorecards with null manager
-     * Runs every day at 02:00 AM
+     * Attribution des evaluateurs manquants, chaque nuit a 2h.
+     *
+     * <p>Le travail lui-meme vit dans {@link ScorecardManagerAssigner} : il est
+     * partage avec l'ouverture d'une campagne, qui l'applique immediatement au
+     * lieu d'attendre la nuit suivante.</p>
      */
     @Scheduled(cron = "0 0 2 * * ?")
     public void scheduleTaskForScorecardManagerUpdate() {
         LOGGER.info("Starting scheduled task: Scorecard Manager Update");
-        
-        // Find all scorecards in active campaigns with null manager
-        Optional<CampaignEntity> activeCampaign = campaignJpaRepository.findFirstByStatusCode("1");
-        
+
+        Optional<CampaignEntity> activeCampaign = campaignJpaRepository.findFirstByStatusCodeAndDeletedFalse("1");
+
         if (activeCampaign.isEmpty()) {
             LOGGER.info("No active campaign found, skipping manager update");
             return;
         }
-        
-        List<ScorecardEntity> scorecardsWithNullManager = scorecardJpaRepository
-            .findByDeletedFalseAndCampaignId(activeCampaign.get().getId())
-            .stream()
-            .filter(scorecard -> scorecard.getManager() == null)
-            .toList();
-        
-        if (scorecardsWithNullManager.isEmpty()) {
-            LOGGER.info("No scorecards with null manager found");
-            return;
-        }
-        
-        LOGGER.info("Found {} scorecards with null manager", scorecardsWithNullManager.size());
-        int updatedCount = 0;
-        
-        for (ScorecardEntity scorecard : scorecardsWithNullManager) {
-            try {
-                // Find the job of the assessed employee (most recent active job)
-                Optional<JobEntity> employeeJob = jobJpaRepository
-                    .findFirstByEmployeeIdAndDeletedFalseOrderByCreatedDesc(scorecard.getAssessed().getId());
-                
-                if (employeeJob.isEmpty()) {
-                    LOGGER.warn("No job found for employee {}", scorecard.getAssessed().getEmployeeNumber());
-                    continue;
-                }
-                
-                // Remonter la hiérarchie organisationnelle pour trouver le manager
-                EmployeeEntity manager = findManagerByOrganizationHierarchy(employeeJob.get());
-                
-                if (manager == null) {
-                    LOGGER.info("No manager found for employee {} in organization hierarchy", 
-                        scorecard.getAssessed().getEmployeeNumber());
-                    continue;
-                }
-                
-                // Update the scorecard with the manager
-                scorecard.setManager(manager);
-                scorecardJpaRepository.save(scorecard);
-                updatedCount++;
-                
-                LOGGER.info("Updated scorecard for employee {} with manager {}", 
-                    scorecard.getAssessed().getEmployeeNumber(), 
-                    manager.getEmployeeNumber());
-                
-            } catch (Exception e) {
-                LOGGER.error("Error updating manager for scorecard {}: {}", 
-                    scorecard.getId(), e.getMessage(), e);
-            }
-        }
-        
-        LOGGER.info("Scorecard Manager Update completed: {} scorecards updated", updatedCount);
+
+        scorecardManagerAssigner.assignMissingManagers(activeCampaign.get());
     }
 
     /**
@@ -399,40 +416,82 @@ public class ScheduledTasks {
      * @param job Le poste de l'employé
      * @return L'employé manager ou null si aucun trouvé
      */
-    private EmployeeEntity findManagerByOrganizationHierarchy(JobEntity job) {
-        if (job.getOrganization() == null) {
-            return null;
+    /**
+     * Cloture les fiches d'une campagne qui vient de se terminer.
+     *
+     * <p>La cloture d'une campagne ne touchait que la campagne. Les fiches, elles,
+     * gardaient leur etat : une fiche notee restait « evaluee » tant que son
+     * titulaire ne l'avait pas validee, et attendait donc une validation que
+     * la fin de la campagne rendait impossible. La seule cloture automatique
+     * existante — sept jours apres la notation — ignorait la campagne et
+     * pouvait tomber bien apres sa fin.</p>
+     *
+     * <p>`automaticClosed` distingue ces fiches de celles que leur titulaire a
+     * validees lui-meme. Et `evaluated_at`, qui reste nul, distingue celles qui
+     * n'ont jamais ete notees : la cloture ne pretend pas qu'une evaluation a
+     * eu lieu, elle constate que la campagne est finie.</p>
+     */
+    private void closeScorecardsOf(CampaignEntity campaign, StatusEntity closedStatus) {
+        List<ScorecardEntity> toClose = scorecardJpaRepository
+                .findByDeletedFalseAndCampaignId(campaign.getId())
+                .stream()
+                .filter(scorecard -> scorecard.getStatus() == null
+                        || !"2".equals(scorecard.getStatus().getCode()))
+                .peek(scorecard -> {
+                    scorecard.setStatus(closedStatus);
+                    scorecard.setAutomaticClosed(true);
+                })
+                .toList();
+
+        if (toClose.isEmpty()) {
+            LOGGER.info("Campagne « {} » : toutes les fiches etaient deja cloturees", campaign.getName());
+            return;
         }
-        
-        OrganizationEntity parent = job.getOrganization();
-        
-        // Remonter la hiérarchie jusqu'à trouver un chef avec un employé assigné
-        while (parent != null) {
-            JobEntity chiefJob = parent.getChiefJob();
-            
-            if (chiefJob != null && chiefJob.getEmployee() != null 
-                && !chiefJob.getId().equals(job.getId())) {
-                LOGGER.info("Manager trouvé pour {} : {} (chef de {})", 
-                    job.getTitle(), chiefJob.getEmployee().getFullName(), parent.getName());
-                return chiefJob.getEmployee();
-            }
-            
-            // Remonter d'un niveau
-            parent = parent.getParent();
-        }
-        
-        return null;
+
+        scorecardJpaRepository.saveAll(toClose);
+        LOGGER.info("Campagne « {} » : {} fiche(s) cloturee(s) avec elle", campaign.getName(), toClose.size());
     }
 
     /**
      * Exécuter la synchronisation des scorecards manquants au démarrage de l'application.
+     *
+     * <p>L'ouverture et la clôture des campagnes passent en premier : elles
+     * décident quelle campagne est active, et les tâches suivantes la
+     * cherchent. Les lancer après garantit qu'elles travaillent sur la bonne.</p>
+     *
+     * <p>Ce rattrapage existe parce qu'un passage manqué n'était jamais repris.
+     * Le serveur arrêté, redémarré ou indisponible à l'heure dite — mise en
+     * production, coupure, poste en veille — perdait la transition jusqu'au
+     * passage suivant. Reprendre la tâche au démarrage ne produit aucun
+     * doublon : chaque étape est conditionnée par le statut, et une campagne
+     * déjà ouverte n'est plus candidate à l'ouverture.</p>
      */
     @EventListener(ApplicationReadyEvent.class)
     public void onApplicationReady() {
         LOGGER.info("Application démarrée - Lancement des tâches initiales");
+        try {
+            scheduleTaskForCampaignStatusChanges();
+        } catch (Exception e) {
+            // Un échec ici ne doit pas empêcher le reste du démarrage.
+            LOGGER.error("Rattrapage du statut des campagnes impossible au démarrage", e);
+        }
+        try {
+            // Rattrapage des derogations expirees pendant un arret du serveur.
+            scheduleTaskForDerogationStatusChanges();
+        } catch (Exception e) {
+            LOGGER.error("Expiration des dérogations impossible au démarrage", e);
+        }
         cleanupInvalidScorecards();
         forceEnrollSpecificEmployees();
         scheduleTaskForMissingScorecards();
+        try {
+            // Meme raison que pour le statut des campagnes : une attribution
+            // manquee a 2h du matin laissait toutes les fiches sans evaluateur
+            // pendant vingt-quatre heures, et les listes d'evaluation vides.
+            scheduleTaskForScorecardManagerUpdate();
+        } catch (Exception e) {
+            LOGGER.error("Attribution des evaluateurs impossible au démarrage", e);
+        }
     }
 
     /**
@@ -444,7 +503,7 @@ public class ScheduledTasks {
         List<String> specificEmails = List.of("adaka@cie.ci", "deliaka@cie.ci");
         
         try {
-            Optional<CampaignEntity> activeCampaign = campaignJpaRepository.findFirstByStatusCode("1");
+            Optional<CampaignEntity> activeCampaign = campaignJpaRepository.findFirstByStatusCodeAndDeletedFalse("1");
             if (activeCampaign.isEmpty()) {
                 LOGGER.warn("Forced Enrollment Skipped: No active campaign found.");
                 return;
@@ -517,7 +576,7 @@ public class ScheduledTasks {
         LOGGER.info("Start scheduler: Missing Scorecards Detection");
         
         try {
-            Optional<CampaignEntity> activeCampaign = campaignJpaRepository.findFirstByStatusCode("1");
+            Optional<CampaignEntity> activeCampaign = campaignJpaRepository.findFirstByStatusCodeAndDeletedFalse("1");
             
             if (activeCampaign.isEmpty()) {
                 LOGGER.info("No active campaign found, skipping missing scorecards detection");
@@ -576,7 +635,7 @@ public class ScheduledTasks {
         }
 
         // Assigner le manager via la hiérarchie organisationnelle
-        EmployeeEntity manager = findManagerByOrganizationHierarchy(job);
+        EmployeeEntity manager = scorecardManagerAssigner.findManagerFor(job);
         if (manager == null) {
             LOGGER.warn("SKIPPING: No manager found for employee {} ({}) - Cannot create scorecard",
                     employee.getFullName(), employee.getEmail());

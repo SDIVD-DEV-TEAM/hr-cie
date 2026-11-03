@@ -89,9 +89,9 @@ public class CampaignController {
     }
 
     @GetMapping("/last-closed-campaign")
-    @Operation(description = "Return campaign in progress")
+    @Operation(description = "Return the most recently closed campaign")
     public ResponseEntity<BaseResponseEntity<Object>> retrieveLastClosedCampaign() {
-        return handleRequestResponse.handleRequest(() -> campaignQuery.readCampaignByStatusCode("2"));
+        return handleRequestResponse.handleRequest(campaignQuery::readLastClosedCampaign);
     }
 
     @PutMapping("/{campaignId}")

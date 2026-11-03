@@ -38,19 +38,32 @@ public interface ScorecardJpaRepository extends JpaRepository<ScorecardEntity, U
      */
     List<ScorecardEntity> findAllByDeletedFalseAndManagerIdAndCampaignId(UUID managerId, UUID campaignId);
 
+    /**
+     * Fiches d'une campagne dont le grade est au rang `minRank` ou plus bas.
+     *
+     * <p>Un rang eleve designe une fonction subalterne : le Directeur General
+     * est au rang 0, les Sous-Directeurs, Directeurs Regionaux et Assistants
+     * au rang 6. « rang >= 6 » designe donc le bas de la hierarchie, « rang >=
+     * 3 » tout ce qui se trouve sous les Directeurs Centraux, inclus.</p>
+     *
+     * <p>Remplace l'enumeration des codes de grade : celle-ci oubliait « AS »,
+     * pourtant au meme rang que « SD » et « DR », et aurait oublie de meme
+     * tout grade cree par la suite. Un grade sans rang reste visible a tous
+     * les niveaux : mieux vaut un agent affiche en trop qu'un agent
+     * silencieusement absent.</p>
+     */
     @Query(value = """
             SELECT DISTINCT s.*
             FROM scorecards s
             INNER JOIN employees e on e.id = s.assessed_id
             INNER JOIN jobs j on j.employee_id = e.id
             INNER JOIN grades g on g.id = j.grade_id
-            INNER JOIN status st on st.id = s.status_id
-            WHERE g.code in :codes
+            WHERE COALESCE(g.rank, 99) >= :min_rank
             AND s.campaign_id = :campaign_id
             AND j.deleted = false
             AND s.deleted = false
             AND e.deleted = false""", nativeQuery = true)
-    List<ScorecardEntity> findAllScorecardWithCampaignAndGrade(@Param("codes") List<String> codes, @Param("campaign_id") UUID campaign_id);
+    List<ScorecardEntity> findAllScorecardWithCampaignAndMinGradeRank(@Param("min_rank") int min_rank, @Param("campaign_id") UUID campaign_id);
 
     @Query(value = """
             SELECT DISTINCT s.*
@@ -79,7 +92,13 @@ public interface ScorecardJpaRepository extends JpaRepository<ScorecardEntity, U
 
     List<ScorecardEntity> findAllByDeletedFalseAndCampaignIdAndStatusNameIn(UUID campaignId, List<String> names);
 
-    List<ScorecardEntity> findFirst3ByAssessedIdOrderByCampaignEndDateDesc(UUID id);
+    List<ScorecardEntity> findFirst3ByDeletedFalseAndAssessedIdOrderByCampaignEndDateDesc(UUID id);
+
+    /** Toutes les fiches d'un employe, archivees comprises, les plus recentes d'abord. */
+    List<ScorecardEntity> findAllByAssessedIdOrderByCreatedDesc(UUID assessedId);
+
+    /** La derniere fiche archivee d'un employe pour une campagne. */
+    Optional<ScorecardEntity> findFirstByDeletedTrueAndAssessedIdAndCampaignIdOrderByCreatedDesc(UUID assessedId, UUID campaignId);
 
     List<ScorecardEntity> findByDeletedFalseAndAssessedIdInAndCampaignId(List<UUID> ids, UUID campaignId);
 

@@ -37,18 +37,15 @@ public class SendInitPasswordEventListener implements OnResetPasswordRequestMess
         try {
             LOGGER.info("Début traitement demande réinitialisation mot de passe pour: {}", employeeDomain.email());
             
+            // Un nouveau code a chaque demande : un code expire ne doit jamais redevenir valable.
             var token = GeneratePassword.get(8, true, false).toUpperCase();
-
-            if (employeeDomain.token() != null) {
-                token = employeeDomain.token();
-            }
 
             employeeDomain.saveToken(token);
             employeeDomain.saveExpiredChangeInitializeTokenDate();
 
             this.employeeRepository.save(employeeDomain);
 
-            this.emailRepositoryPort.sendEmail(employeeDomain.email(), "[Evaluation RH] - Initialisation du mot de passe", token, "init_password", employeeDomain.lastname() + " " + employeeDomain.firstname());
+            this.emailRepositoryPort.sendEmail(employeeDomain.email(), "[Évaluation RH] - Initialisation du mot de passe", token, "init_password", employeeDomain.lastname() + " " + employeeDomain.firstname());
             
             LOGGER.info("Email de réinitialisation envoyé avec succès à: {}", employeeDomain.email());
         } catch (Exception e) {

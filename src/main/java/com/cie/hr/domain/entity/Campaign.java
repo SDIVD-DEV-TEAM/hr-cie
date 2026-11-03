@@ -5,6 +5,7 @@ import com.cie.hr.domain.port.CampaignRepositoryPort;
 import lombok.Getter;
 import lombok.Setter;
 
+import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.UUID;
 
@@ -30,18 +31,64 @@ public class Campaign {
         this.deleted = deleted;
     }
 
+    /** Les messages de cette classe sont lus tels quels par l'utilisateur. */
+    private static String formatDate(Date date) {
+        return new SimpleDateFormat("dd/MM/yyyy").format(date);
+    }
+
+    /** Deux campagnes ne peuvent pas porter le meme nom (casse ignoree). */
+    private void checkNameIsFree(CampaignRepositoryPort campaignRepositoryPort, UUID excludedId) {
+        if (campaignRepositoryPort.existsCampaignNamed(this.name, excludedId)) {
+            throw new DomainException("Une campagne porte déjà le nom « " + this.name.trim() + " ».");
+        }
+    }
+
     public void checkBusinessRules(CampaignRepositoryPort campaignRepositoryPort) {
+        checkNameIsFree(campaignRepositoryPort, null);
+
         if (this.startDate.before(new Date())) {
-            throw new DomainException("The start date must be older than today");
+            throw new DomainException("La date de début ne peut pas être dans le passé.");
         }
 
-        var result = campaignRepositoryPort.checkIfEndDateGreaterThan(this.startDate);
-        if (result) {
-            throw new DomainException("The date: " + this.startDate + "is already include in another campaign");
-        }
-
+        // L'ordre compte : on verifie que la periode tient debout avant de la
+        // comparer aux autres.
         if (this.startDate.after(endDate)) {
-            throw new DomainException("The start date must be older than the end date");
+            throw new DomainException("La date de début doit précéder la date de fin.");
+        }
+
+        if (campaignRepositoryPort.overlapsExistingCampaign(this.startDate, this.endDate)) {
+            throw new DomainException(
+                    "La période du " + formatDate(this.startDate)
+                            + " au " + formatDate(this.endDate)
+                            + " chevauche une campagne existante.");
+        }
+    }
+
+    /**
+     * Regles applicables a la MODIFICATION d'une campagne.
+     *
+     * <p>Elles different de celles de la creation sur deux points, et c'est
+     * pourquoi elles ne peuvent pas etre les memes : une campagne en cours a
+     * forcement commence dans le passe, et elle se chevauche elle-meme. On
+     * verifie donc que la periode tient debout, et qu'elle n'empiete sur
+     * aucune AUTRE campagne.</p>
+     *
+     * <p>La modification ne verifiait rien du tout : prolonger une campagne
+     * par-dessus le demarrage de la suivante passait sans un mot, et donnait
+     * deux campagnes ouvertes en meme temps.</p>
+     */
+    public void checkUpdateRules(CampaignRepositoryPort campaignRepositoryPort) {
+        checkNameIsFree(campaignRepositoryPort, this.id);
+
+        if (this.startDate.after(this.endDate)) {
+            throw new DomainException("La date de début doit précéder la date de fin.");
+        }
+
+        if (campaignRepositoryPort.overlapsExistingCampaign(this.startDate, this.endDate, this.id)) {
+            throw new DomainException(
+                    "La période du " + formatDate(this.startDate)
+                            + " au " + formatDate(this.endDate)
+                            + " chevauche une campagne existante.");
         }
     }
 

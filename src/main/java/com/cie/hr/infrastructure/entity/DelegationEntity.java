@@ -36,4 +36,20 @@ public class DelegationEntity extends AbstractEntity {
 
     @Column(columnDefinition = "TEXT")
     private String reason;
+
+    /**
+     * Motif de la levee de la delegation : annulation par l'evaluateur ou rejet
+     * par le relais. L'auteur distingue les deux cas, le motif les explique.
+     */
+    @Column(name = "removal_reason", columnDefinition = "TEXT")
+    private String removalReason;
+
+    @ManyToOne
+    @JoinColumn(name = "removed_by_id")
+    private EmployeeEntity removedBy;
+
+    /** Evaluateur de la fiche avant la delegation, a qui elle revient a la levee. */
+    @ManyToOne
+    @JoinColumn(name = "previous_manager_id")
+    private EmployeeEntity previousManager;
 }

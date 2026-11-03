@@ -65,7 +65,7 @@ public class OrganizationQuery {
 
         organizationVms.forEach(organization -> {
             if (organization.getParent() != null) {
-                var directions = organizationJpaRepository.findByParentId(organization.getId());
+                int directions = countDirectionsUnder(organization);
                 EmployeeEntity employee;
                 int toEvaluate = 0;
                 AtomicInteger evaluated = new AtomicInteger();
@@ -90,7 +90,7 @@ public class OrganizationQuery {
                         organization.getType().getName(),
                         organization.getChiefJob() == null ? "" : organization.getChiefJob().getEmployee() == null ? null : organization.getChiefJob().getEmployee().getFullName(),
                         organization.getChiefJob() == null ? "" : organization.getChiefJob().getTitle(),
-                        directions.size(),
+                        directions,
                         toEvaluate,
                         evaluated.get(),
                         true,
@@ -126,7 +126,9 @@ public class OrganizationQuery {
                     parentOrganization.getType().getName(),
                     parentOrganization.getChiefJob() == null ? "" : parentOrganization.getChiefJob().getEmployee() == null ? null : parentOrganization.getChiefJob().getEmployee().getFullName(),
                     parentOrganization.getChiefJob() == null ? "" : parentOrganization.getChiefJob().getTitle(),
-                    0,
+                    // Etait ecrit en dur a 0 : la carte du Pole DG annoncait
+                    // « 0 direction » alors qu'il en porte directement.
+                    countDirectionsUnder(parentOrganization),
                     toEvaluate,
                     evaluated.get(),
                     true,
@@ -135,6 +137,18 @@ public class OrganizationQuery {
             );
         }
         return element;
+    }
+
+    /**
+     * Directions rattachees directement a une organisation : ses enfants non
+     * supprimes, hors poles. Le Pole DG a pour enfants les cinq autres poles,
+     * qui ne sont pas des directions.
+     */
+    private int countDirectionsUnder(OrganizationEntity organization) {
+        return (int) organizationJpaRepository.findByParentId(organization.getId()).stream()
+                .filter(child -> !child.isDeleted())
+                .filter(child -> child.getType() == null || !"Pôle".equals(child.getType().getName()))
+                .count();
     }
 
     public OrganizationCompleteVM readCompleteViewDetails(UUID organizationId) {
@@ -282,8 +296,13 @@ public class OrganizationQuery {
             List<String> codes;
             codes = List.of("Pôle", "Direction centrale", "Direction");
             OrganizationEntity organizationEntity = organization.get();
-            List<JobEntity> jobOnOrganization = organizationEntity.getJobs();
-            List<OrganizationEntity> allOrganizationUnder = organizationJpaRepository.findByParentId(organization.get().getId());
+            // Postes et sous-organisations supprimes ecartes : la liste ne
+            // filtrait rien, et un poste supprime restait affiche dans
+            // l'organigramme comme un poste vacant.
+            List<JobEntity> jobOnOrganization = organizationEntity.getJobs() == null ? List.of()
+                    : organizationEntity.getJobs().stream().filter(job -> !job.isDeleted()).toList();
+            List<OrganizationEntity> allOrganizationUnder = organizationJpaRepository.findByParentId(organization.get().getId())
+                    .stream().filter(child -> !child.isDeleted()).toList();
             List<OrganizationListDetails> details = new ArrayList<>();
             List<JobWithEmployeeInfoVm> jobsList = new ArrayList<>();
             List<UUID> uuids = new ArrayList<>();
@@ -312,12 +331,18 @@ public class OrganizationQuery {
                 if (org.getChiefJob() != null) {
                     jobs.removeIf(e -> e.getCode().equals(org.getChiefJob().getCode()));
                 }
-                int countDirections = 0;
+                int countDirections;
                 int toEvaluate = 0;
                 int evaluated = 0;
                 if (!findDirection.isEmpty()) {
                     var directions = organizationJpaRepository.findByParentId(org.getId());
-                    countDirections = directions.size();
+                    countDirections = (int) directions.stream().filter(child -> !child.isDeleted()).count();
+                } else {
+                    // Sans sous-direction, la carte annonce ses POSTES : le
+                    // compteur restait a 0 et la ligne disparaissait, ce qui
+                    // donnait une carte plus courte que ses voisines.
+                    countDirections = org.getJobs() == null ? 0
+                            : (int) org.getJobs().stream().filter(job -> !job.isDeleted()).count();
                 }
 
                 if (org.getChiefJob() != null && org.getChiefJob().getEmployee() != null) {

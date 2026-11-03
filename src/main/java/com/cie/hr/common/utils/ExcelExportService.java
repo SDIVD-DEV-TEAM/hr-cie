@@ -250,6 +250,15 @@ public class ExcelExportService {
 
             // Préparer le fichier Excel pour téléchargement
             ByteArrayOutputStream out = new ByteArrayOutputStream();
+            // Le fichier s'ouvre sur l'onglet a remplir, place en premier ; les
+            // onglets « Unités » et « Formules de calcul » ne sont que des listes
+            // de reference. L'import lit l'onglet par son nom : l'ordre est libre.
+            workbook.setSheetOrder("Contrat Objectifs", 0);
+            workbook.setActiveSheet(0);
+            for (int i = 1; i < workbook.getNumberOfSheets(); i++) {
+                workbook.getSheetAt(i).setSelected(false);
+            }
+            workbook.setSelectedTab(0);
             workbook.write(out);
             workbook.close();
             return out.toByteArray();

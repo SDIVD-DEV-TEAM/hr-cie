@@ -25,6 +25,12 @@ public interface DelegationJpaRepository extends JpaRepository<DelegationEntity,
 
     List<DelegationEntity> findByCampaignIdAndGiverIdAndDeletedFalse(UUID campaignId, UUID employeeId);
 
+    /** Delegations actives portant sur des fiches dont l'agent etait l'evaluateur. */
+    List<DelegationEntity> findByCampaignIdAndPreviousManagerIdAndDeletedFalse(UUID campaignId, UUID employeeId);
+
+    /** Historique d'une fiche : les delegations levees comprises. */
+    List<DelegationEntity> findByEmployeeIdAndCampaignIdOrderByCreatedDesc(UUID employeeId, UUID campaignId);
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT e FROM DelegationEntity e WHERE e.id = :id")
     Optional<DelegationEntity> findByIdForWrite(@Param("id") UUID id);

@@ -24,6 +24,16 @@ public class HandleRequestResponse {
 
     private final Logger LOGGER = LoggerFactory.getLogger(getClass());
 
+    /**
+     * Message montre a l'utilisateur pour une erreur imprevue.
+     *
+     * <p>Il etait en anglais, au milieu d'une application en francais, et ne
+     * disait rien d'utile. Le detail technique reste dans le champ `errors` et
+     * dans les journaux, la ou il sert au diagnostic.</p>
+     */
+    private static final String UNEXPECTED_ERROR_MESSAGE =
+            "Une erreur inattendue est survenue. Si elle se reproduit, signalez-la au service technique.";
+
     public ResponseEntity<BaseResponseEntity<Object>> handleRequest(Supplier<Object> request) {
         try {
             Object data = request.get();
@@ -33,10 +43,10 @@ public class HandleRequestResponse {
             return createResponseEntity(HttpStatus.BAD_REQUEST.value(), ex.getMessage(), true, null, ex.getMessage(), HttpStatus.BAD_REQUEST);
         } catch (ConstraintViolationException ex) {
             LOGGER.error("ConstraintViolationException : {}", ex.getMessage());
-            return createResponseEntity(HttpStatus.INTERNAL_SERVER_ERROR.value(), "An error occurred while processing the request", true, null, ex.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+            return createResponseEntity(HttpStatus.INTERNAL_SERVER_ERROR.value(), UNEXPECTED_ERROR_MESSAGE, true, null, ex.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
         } catch (Exception ex) {
             LOGGER.error("Exception : {}", ex.getMessage());
-            return createResponseEntity(HttpStatus.INTERNAL_SERVER_ERROR.value(), "An error occurred while processing the request", true, null, ex.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
+            return createResponseEntity(HttpStatus.INTERNAL_SERVER_ERROR.value(), UNEXPECTED_ERROR_MESSAGE, true, null, ex.getMessage(), HttpStatus.INTERNAL_SERVER_ERROR);
         }
     }
 

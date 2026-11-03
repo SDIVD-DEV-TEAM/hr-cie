@@ -178,7 +178,7 @@ public class EmployeeDomain extends BaseEntity<EmployeeId> implements Employee {
 
     @Override
     public void saveExpiredChangeInitializeTokenDate() {
-        this.changeExpiredDate = LocalDateTime.now().plusMinutes(10);
+        this.changeExpiredDate = LocalDateTime.now().plusMinutes(2);
     }
 
     @Override

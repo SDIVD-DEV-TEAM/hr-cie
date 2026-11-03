@@ -39,7 +39,23 @@ public class EmployeeBootstrapCommandLineRunner implements CommandLineRunner {
         var profileRH = profileJpaRepository.findFirstByCode("RH");
         if (profileRH.isPresent()) {
             // Employé RH 1: Raymond Ano
-            var checkEmployeeRH1 = employeeJpaRepository.findFirstByEmployeeNumber("0000");
+            //
+            // Le compte est reconnu a son ADRESSE, et non plus a son matricule.
+            //
+            // L'amorcage cherchait le matricule « 0000 ». Un gestionnaire RH
+            // ayant renomme ce matricule — le formulaire des employes en exige
+            // sept —, le compte est devenu invisible a ses propres yeux : au
+            // redemarrage suivant, l'amorcage n'a plus rien trouve et a cree un
+            // SECOND compte portant la meme adresse. L'authentification, qui
+            // identifie par l'adresse, a cesse de fonctionner pour les deux :
+            // « Query did not return a unique result: 2 results were returned ».
+            //
+            // L'adresse est l'identite reelle d'un compte ici : c'est par elle
+            // qu'on se connecte, et c'est elle que le code refuse de voir en
+            // double. L'amorcage s'y fie desormais, et le matricule redevient
+            // une donnee comme une autre, librement modifiable.
+            var checkEmployeeRH1 = employeeJpaRepository
+                    .findByEmailAndDeletedFalse("staffdctd@gmail.com");
             if (checkEmployeeRH1.isEmpty()) {
                 var employee1 = EmployeeEntity.builder()
                         .profile(profileRH.get())
@@ -112,8 +128,15 @@ public class EmployeeBootstrapCommandLineRunner implements CommandLineRunner {
         if (checkEmployeeDG.isPresent()) {
             JobEntity jobDG = checkEmployeeDG.get();
             if (jobDG.getEmployee() == null) {
-                // Vérifier si l'employé DG existe déjà (par matricule)
-                var existingDG = employeeJpaRepository.findFirstByEmployeeNumber("0001");
+                // Vérifier si l'employé DG existe déjà — par son ADRESSE.
+                //
+                // Le repère était ici aussi le matricule, « 0001 ». Le même
+                // piège s'y tend : renommer ce matricule depuis le formulaire
+                // des employés rendrait le Directeur Général invisible à
+                // l'amorçage, qui en créerait un second portant la même
+                // adresse — et plus personne ne pourrait se connecter avec.
+                var existingDG = employeeJpaRepository
+                        .findByEmailAndDeletedFalse("info@dctd-cie.com");
                 if (existingDG.isPresent()) {
                     // Vérifier si cet employé n'est pas déjà affecté à un autre poste
                     var existingJob = jobJpaRepository.findByEmployeeId(existingDG.get().getId());

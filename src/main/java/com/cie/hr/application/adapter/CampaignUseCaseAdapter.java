@@ -21,8 +21,8 @@ import com.cie.hr.common.utils.CheckRHEmployee;
 import com.cie.hr.common.utils.ScorecardUtils;
 import com.cie.hr.domain.entity.Campaign;
 import com.cie.hr.domain.entity.EmployeeDomain;
+import com.cie.hr.domain.entity.Grade;
 import com.cie.hr.domain.entity.Job;
-import com.cie.hr.domain.entity.Profile;
 import com.cie.hr.domain.entity.ScorecardDomain;
 import com.cie.hr.domain.entity.Status;
 import com.cie.hr.domain.port.CampaignRepositoryPort;
@@ -83,17 +83,21 @@ public class CampaignUseCaseAdapter implements CampaignUseCases {
             return campaign.getId();
         }
 
+        // Les modeles sont lus UNE fois, avant la boucle. Chaque fiche les
+        // recopie ensuite : sur cinquante employes, deux requetes au lieu de
+        // cinquante lectures du meme objet.
+        ScorecardUtils.ScorecardTemplates templates = scorecardUtils.loadTemplates();
+
         List<ScorecardDomain> scorecardList = new ArrayList<>();
-        jobs.stream().filter(job -> job.getParentId() != null && job.getEmployeeId() != null).forEach(job -> {
+        jobs.stream().filter(job -> isEligibleForScorecard(job)).forEach(job -> {
             EmployeeDomain employee = job.getEmployeeId();
             scorecardUtils.removeExistingScorecard(employee, campaign);
-            Optional<Job> parentJob = jobRepositoryPort.findById(job.getParentId());
-            if (parentJob.isEmpty()) {
-                return;
-            }
-            Profile profile = employee.profile();
-            boolean isManager = !profile.getCode().equals("CE");
-            ScorecardDomain scorecard = isManager ? scorecardUtils.createScorecardForManager(job, campaign, employee, status.get()) : scorecardUtils.createScorecardForExpert(job, campaign, employee, status.get());
+            // Le modele depend du GRADE du poste (CE = Conseiller & Expert), pas
+            // du profil d'acces (USR / RH / RHU), qui ne vaut jamais "CE".
+            boolean isManager = !isExpertGrade(job);
+            ScorecardDomain scorecard = isManager
+                    ? scorecardUtils.createScorecardForManager(job, campaign, employee, status.get(), templates)
+                    : scorecardUtils.createScorecardForExpert(job, campaign, employee, status.get(), templates);
             if (scorecard != null) {
                 scorecardList.add(scorecard);
             }
@@ -104,6 +108,42 @@ public class CampaignUseCaseAdapter implements CampaignUseCases {
 
         // Retour de l'id de la campagne
         return campaign.getId();
+    }
+
+    /**
+     * Un poste donne-t-il lieu a une fiche de notation ?
+     *
+     * La condition portait auparavant sur `job.getParentId() != null` : seuls
+     * les postes ayant un POSTE PARENT recevaient une fiche. Or l'arbre des
+     * postes est troue — dix postes occupes n'ont pas de parent, dont celui du
+     * Directeur General. Ces dix personnes etaient donc ecartees en silence, et
+     * une campagne naissait avec 41 fiches au lieu de 50. Elles n'etaient
+     * rattrapees que la nuit suivante, a 3h, par
+     * `ScheduledTasks.scheduleTaskForMissingScorecards`.
+     *
+     * Le poste parent ne servait d'ailleurs a rien d'autre : il etait charge
+     * puis jamais utilise. Sa disparition economise une requete par employe.
+     *
+     * Restent deux conditions, celles qui ont un sens :
+     *
+     *   - le poste est occupe : on ne note pas une chaise vide ;
+     *   - son titulaire n'est pas le Directeur General, que personne n'evalue.
+     *     C'est deja la regle de la tache de 3h, qui le saute explicitement.
+     */
+    private boolean isEligibleForScorecard(Job job) {
+        if (job.getEmployeeId() == null) {
+            return false;
+        }
+
+        Grade grade = job.getGrade();
+        if (grade == null) {
+            return false;
+        }
+
+        boolean isTopOfHierarchy = "DG".equalsIgnoreCase(grade.getCode())
+                || (grade.getRank() != null && grade.getRank() == 0);
+
+        return !isTopOfHierarchy;
     }
 
     @Override
@@ -120,6 +160,9 @@ public class CampaignUseCaseAdapter implements CampaignUseCases {
             throw new ApplicationException("Cette campagne n'existe pas");
         }
         Campaign campaign = getCampaign(command, findCampaign.get());
+        // Les dates etaient posees sans aucun controle : seule la creation
+        // verifiait l'ordre et le chevauchement.
+        campaign.checkUpdateRules(campaignRepositoryPort);
         campaignRepositoryPort.updateAndSave(campaign);
         return campaign.getId();
     }
@@ -169,7 +212,16 @@ public class CampaignUseCaseAdapter implements CampaignUseCases {
         }
         Campaign campaign = findCampaign.get();
 
-        if (!campaign.getStatus().getCode().equals("1")) {
+        // Seule une campagne NON DEMARREE peut etre supprimee.
+        //
+        // La condition etait inversee : `!code.equals("1")` refusait tout ce qui
+        // n'etait PAS en cours — donc precisement les campagnes qu'on a le droit
+        // de supprimer — et laissait passer celles qui sont en cours, dont les
+        // fiches sont peut-etre deja notees. Le message, lui, decrivait la
+        // regle voulue.
+        //
+        // Codes de statut : 0 notStarted, 1 inProgress, 2 closed.
+        if (!campaign.getStatus().getCode().equals("0")) {
             throw new ApplicationException("Impossible de supprimer une campagne qui est déjà démarrée ou qui est clôturée");
         }
         List<ScorecardDomain> campaignScoreCards = scoreCardRepositoryPort.findByCampaignId(campaign.getId());
@@ -248,25 +300,43 @@ public class CampaignUseCaseAdapter implements CampaignUseCases {
                 throw new ApplicationException("Cette campagne a été supprimée");
             }
 
-            Optional<Status> status = statusRepositoryPort.findByCode("1");
-            if (status.isEmpty()) {
+            Optional<Status> inProgress = statusRepositoryPort.findByCode("1");
+            if (inProgress.isEmpty()) {
                 throw new ApplicationException("Ce status n'existe pas");
             }
 
-            // Clôturer les campagnes ouvertes s'ils en existent
-            List<Campaign> openedCampaigns = campaignRepositoryPort.findByStatusCodeIn(Collections.singletonList("1"));
-
-            if (!openedCampaigns.isEmpty()) {
-                openedCampaigns.forEach(c -> {
-                    c.setStatus(status.get());
-                    campaignRepositoryPort.updateAndSave(c);
-                });
+            Optional<Status> closed = statusRepositoryPort.findByCode("2");
+            if (closed.isEmpty()) {
+                throw new ApplicationException("Ce status n'existe pas");
             }
 
-            campaign.get().setStatus(status.get());
-            campaignRepositoryPort.updateAndSave(campaign.get());
+            // Clôturer les campagnes ouvertes : une seule campagne à la fois.
+            //
+            // Ce bloc posait le statut "1" — « en cours » — sur des campagnes
+            // déjà en cours : la seule garde censée appliquer la règle tournait
+            // à vide, et deux campagnes pouvaient rester ouvertes.
+            List<Campaign> openedCampaigns = campaignRepositoryPort.findByStatusCodeIn(Collections.singletonList("1"));
 
-            campaignQuery.startCampaign(campaign.get().getId());
+            openedCampaigns.stream()
+                    .filter(opened -> !opened.getId().equals(campaign.get().getId()))
+                    .forEach(opened -> {
+                        opened.setStatus(closed.get());
+                        campaignRepositoryPort.updateAndSave(opened);
+                    });
+
+            // `startCampaign` pose lui-même le statut « en cours » ET envoie
+            // les courriels de démarrage — mais seulement si la campagne est
+            // encore « non débutée ». On le laissait précéder d'un changement
+            // de statut qui le rendait inopérant : les courriels ne partaient
+            // jamais par cette voie. On lui laisse donc la main.
+            if ("0".equals(campaign.get().getStatus().getCode())) {
+                campaignQuery.startCampaign(campaign.get().getId());
+            } else {
+                // Réouverture d'une campagne clôturée : aucun courriel, le
+                // démarrage a déjà été annoncé en son temps.
+                campaign.get().setStatus(inProgress.get());
+                campaignRepositoryPort.updateAndSave(campaign.get());
+            }
             return true;
         } catch (Exception e) {
             LOGGER.error("An error occurred while opening the campaign", e);
@@ -302,6 +372,10 @@ public class CampaignUseCaseAdapter implements CampaignUseCases {
 
         int totalCreated = 0;
 
+        // Meme raison que dans createCampaign : les modeles ne changent pas
+        // d'un employe a l'autre, ni d'une campagne a l'autre.
+        ScorecardUtils.ScorecardTemplates templates = scorecardUtils.loadTemplates();
+
         for (Campaign campaign : activeCampaigns) {
             Optional<Status> status = statusRepositoryPort.findByCode("0");
             if (status.isEmpty()) {
@@ -327,12 +401,11 @@ public class CampaignUseCaseAdapter implements CampaignUseCases {
                 }
 
                 // Créer le scorecard manquant
-                Profile profile = employee.profile();
-                boolean isManager = !profile.getCode().equals("CE");
+                boolean isManager = !isExpertGrade(job);
 
                 ScorecardDomain scorecard = isManager
-                        ? scorecardUtils.createScorecardForManager(job, campaign, employee, status.get())
-                        : scorecardUtils.createScorecardForExpert(job, campaign, employee, status.get());
+                        ? scorecardUtils.createScorecardForManager(job, campaign, employee, status.get(), templates)
+                        : scorecardUtils.createScorecardForExpert(job, campaign, employee, status.get(), templates);
 
                 if (scorecard != null) {
                     // Assigner le manager si possible
@@ -364,4 +437,9 @@ public class CampaignUseCaseAdapter implements CampaignUseCases {
         return totalCreated;
     }
 
+
+    /** Le poste releve-t-il du grade Conseiller & Expert (modele de fiche Expert) ? */
+    private static boolean isExpertGrade(Job job) {
+        return job.getGrade() != null && "CE".equals(job.getGrade().getCode());
+    }
 }

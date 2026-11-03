@@ -49,12 +49,25 @@ public interface JobJpaRepository extends JpaRepository<JobEntity, UUID> {
 
     List<JobEntity> findByParentIdOrEmployeeIdIn(UUID id, List<UUID> employees);
 
+    /**
+     * Postes occupes dont le grade est strictement superieur au rang donne, un
+     * rang plus petit designant un grade plus eleve.
+     *
+     * <p>Sert a proposer les relais possibles d'une delegation : seul un agent
+     * mieux gradee que l'evalue peut noter a la place de l'evaluateur. L'evalue
+     * lui-meme est exclu, ainsi que les postes et les agents supprimes, que la
+     * requete d'origine remontait.</p>
+     */
     @Query(value = """
             SELECT j.* FROM employees e
             INNER JOIN jobs j on j.employee_id = e.id
             INNER JOIN grades g on g.id = j.grade_id
-            WHERE g.rank < :rank""", nativeQuery = true)
-    List<JobEntity> findByJobGradeRankLessThan(@Param("rank") int rank);
+            WHERE g.rank < :rank
+              AND j.deleted = false
+              AND e.deleted = false
+              AND e.id <> :excludedEmployeeId""", nativeQuery = true)
+    List<JobEntity> findByJobGradeRankLessThan(@Param("rank") int rank,
+                                              @Param("excludedEmployeeId") UUID excludedEmployeeId);
 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("SELECT e FROM JobEntity e WHERE e.id = :id")

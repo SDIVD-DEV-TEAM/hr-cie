@@ -14,6 +14,9 @@ import java.util.UUID;
 public interface EmployeeRepositoryPort extends AbstractRepository<EmployeeDomain, UUID> {
     Optional<EmployeeDomain> findByEmail(String email);
 
+    /** Compte desactive par son e-mail (consultation seule de ses fiches). */
+    Optional<EmployeeDomain> findDeactivatedByEmail(String email);
+
     Optional<Boolean> existsById(UUID id);
 
     Optional<EmployeeDomain> findByEmployeeNumber(String employeeNumber);

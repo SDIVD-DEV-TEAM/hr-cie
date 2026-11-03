@@ -20,13 +20,32 @@ import java.util.UUID;
  */
 @Repository
 public interface CampaignJpaRepository extends JpaRepository<CampaignEntity, UUID> {
-    boolean existsByEndDateGreaterThan(Date start_date);
+    /**
+     * Existe-t-il une campagne VIVANTE qui chevauche la periode donnee ?
+     *
+     * Deux periodes se chevauchent quand chacune commence avant que l'autre ne
+     * finisse. L'ancienne requete, `existsByEndDateGreaterThan`, ne testait que
+     * la premiere moitie : elle refusait toute campagne commencant avant la fin
+     * de la plus tardive, ou qu'elle soit dans le calendrier. Inserer une
+     * campagne AVANT une campagne future etait donc impossible.
+     *
+     * Elle ne filtrait pas non plus sur `deleted` : une campagne supprimee
+     * continuait de bloquer, sans que rien ne l'explique a l'ecran.
+     */
+    boolean existsByDeletedFalseAndStartDateLessThanAndEndDateGreaterThan(Date endDate, Date startDate);
 
-    Optional<CampaignEntity> findFirstByStartDateLessThanEqualAndStatusCodeOrderByStartDateDesc(Date today, String code);
+    boolean existsByDeletedFalseAndNameIgnoreCase(String name);
 
-    Optional<CampaignEntity> findFirstByEndDateLessThanEqualAndStatusCodeNot(Date today, String code);
+    boolean existsByDeletedFalseAndNameIgnoreCaseAndIdNot(String name, UUID id);
 
-    List<CampaignEntity> findByEndDateLessThanEqualAndStatusCode(Date today, String code);
+    /** Idem, en ignorant une campagne : celle que l'on est en train de modifier. */
+    boolean existsByDeletedFalseAndIdNotAndStartDateLessThanAndEndDateGreaterThan(UUID id, Date endDate, Date startDate);
+
+    Optional<CampaignEntity> findFirstByDeletedFalseAndStartDateLessThanEqualAndStatusCodeOrderByStartDateDesc(Date today, String code);
+
+    Optional<CampaignEntity> findFirstByDeletedFalseAndEndDateLessThanEqualAndStatusCodeNot(Date today, String code);
+
+    List<CampaignEntity> findByDeletedFalseAndEndDateLessThanEqualAndStatusCode(Date today, String code);
 
     Optional<CampaignEntity> findFirstByStatusCodeAndDeletedFalse(String code);
 

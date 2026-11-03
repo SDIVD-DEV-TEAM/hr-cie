@@ -86,4 +86,27 @@ public class ScorecardRepositoryAdapter implements ScoreCardRepositoryPort {
     public void delete(ScorecardDomain scorecardDomain) {
         scorecardJpaRepository.delete(ScorecardMapper.toEntity(scorecardDomain));
     }
+
+    @Override
+    public void archive(ScorecardDomain scorecardDomain) {
+        scorecardJpaRepository.findById(scorecardDomain.getId()).ifPresent(entity -> {
+            entity.setDeleted(true);
+            scorecardJpaRepository.save(entity);
+        });
+    }
+
+    @Override
+    public boolean restoreLastArchived(UUID assessedId, UUID campaignId) {
+        if (scorecardJpaRepository.findByDeletedFalseAndAssessedIdAndCampaignId(assessedId, campaignId).isPresent()) {
+            return false;
+        }
+        return scorecardJpaRepository
+                .findFirstByDeletedTrueAndAssessedIdAndCampaignIdOrderByCreatedDesc(assessedId, campaignId)
+                .map(entity -> {
+                    entity.setDeleted(false);
+                    scorecardJpaRepository.save(entity);
+                    return true;
+                })
+                .orElse(false);
+    }
 }

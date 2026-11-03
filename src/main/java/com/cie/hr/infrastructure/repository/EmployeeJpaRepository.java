@@ -37,6 +37,12 @@ public interface EmployeeJpaRepository extends JpaRepository<EmployeeEntity, UUI
 
     Optional<EmployeeEntity> findFirstByProfileCode(String code);
 
+    /** Compte desactive par son e-mail : il garde un acces en consultation seule. */
+    Optional<EmployeeEntity> findFirstByEmailAndDeletedTrueOrderByCreatedDesc(String email);
+
+    /** Employes supprimes (depart, retraite) : la liste des comptes desactives. */
+    List<EmployeeEntity> findAllByDeletedTrueOrderByLastnameAscFirstnameAsc();
+
     @Query(value = "SELECT e.* FROM jobs j RIGHT JOIN employees e on e.id = j.employee_id WHERE e.deleted = false ORDER BY e.created_at DESC", nativeQuery = true)
     List<EmployeeEntity> findAllEmployeeJobs();
 

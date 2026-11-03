@@ -14,7 +14,9 @@ public record CreateJobCommand(
         String code,
         UUID gradeId,
         UUID employeeId,
-        UUID organisationId
+        UUID organisationId,
+        /** Poste superieur choisi par la RH ; a defaut, une proposition est calculee. */
+        UUID parentId
 ) implements Command<JobUseCases, UUID> {
     @Override
     public UUID execute(JobUseCases useCase) {

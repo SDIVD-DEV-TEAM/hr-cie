@@ -28,4 +28,6 @@ public class LoginEmployee {
     boolean hasEvaluation;
     boolean hasPerformances;
     String jobTitle;
+    /** Compte desactive : consultation seule de ses propres fiches. */
+    boolean deactivated;
 }
