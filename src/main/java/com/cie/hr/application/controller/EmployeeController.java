@@ -316,9 +316,10 @@ public class EmployeeController {
     }
 
     @PatchMapping("/reactivate-employee/{employeeId}")
-    ResponseEntity<BaseResponseEntity<Object>> reactivateEmployee(@PathVariable("employeeId") UUID employeeId) {
+    ResponseEntity<BaseResponseEntity<Object>> reactivateEmployee(@PathVariable("employeeId") UUID employeeId,
+                                                                  @RequestParam(value = "restoreJob", defaultValue = "true") boolean restoreJob) {
         return handleRequestResponse.handleRequest(() -> {
-            ReactivateUserCommand command = new ReactivateUserCommand(employeeId);
+            ReactivateUserCommand command = new ReactivateUserCommand(employeeId, restoreJob);
             LOGGER.info("ReactivateUserCommand {}", command);
             return command.execute(employeeUseCases);
         });

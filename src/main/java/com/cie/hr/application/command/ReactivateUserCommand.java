@@ -10,7 +10,9 @@ import java.util.UUID;
  * @project hr-cie
  */
 public record ReactivateUserCommand(
-        UUID employeeId
+        UUID employeeId,
+        /** Rendre a un employe desactive le poste laisse a son depart, s'il est libre. */
+        boolean restoreJob
 ) implements Command<EmployeeUseCases, Boolean> {
 
     @Override

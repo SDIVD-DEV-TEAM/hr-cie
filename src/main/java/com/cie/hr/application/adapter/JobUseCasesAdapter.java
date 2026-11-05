@@ -1,5 +1,6 @@
 package com.cie.hr.application.adapter;
 
+import com.cie.hr.domain.port.JobHistoryPort;
 import com.cie.hr.domain.port.DelegationRepositoryPort;
 import com.cie.hr.common.utils.SuperiorJobResolver;
 import java.io.IOException;
@@ -88,6 +89,8 @@ public class JobUseCasesAdapter implements JobUseCases {
 
     private final DelegationRepositoryPort delegationRepositoryPort;
 
+    private final JobHistoryPort jobHistoryPort;
+
     public JobUseCasesAdapter(OrganizationRepositoryPort organizationRepositoryPort, JobRepositoryPort jobRepositoryPort,
                               EmployeeRepositoryPort employeeRepository, GradeRepositoryPort gradeRepositoryPort,
                               CheckRHEmployee checkRHEmployee, ScoreCardRepositoryPort scoreCardRepositoryPort,
@@ -97,7 +100,9 @@ public class JobUseCasesAdapter implements JobUseCases {
                               StatusRepositoryPort statusRepositoryPort,
                               NoteDistributionRepositoryPort noteDistributionRepositoryPort,
                               SuperiorJobResolver superiorJobResolver,
-                              DelegationRepositoryPort delegationRepositoryPort) {
+                              DelegationRepositoryPort delegationRepositoryPort,
+                              JobHistoryPort jobHistoryPort) {
+        this.jobHistoryPort = jobHistoryPort;
         this.superiorJobResolver = superiorJobResolver;
         this.delegationRepositoryPort = delegationRepositoryPort;
         this.organizationRepositoryPort = organizationRepositoryPort;
@@ -245,6 +250,7 @@ public class JobUseCasesAdapter implements JobUseCases {
             updateScorecardManager(employeeDomain, newJob);
         }
 
+        recordJobHistory();
         return newJob.getId();
     }
 
@@ -335,7 +341,8 @@ public class JobUseCasesAdapter implements JobUseCases {
                 // La fiche qui vient d'etre creee recoit elle aussi son evaluateur.
                 updateScorecardManager(jobRefreshed.getEmployeeId(), jobRefreshed);
             }
-            
+
+            recordJobHistory();
             return jobRefreshed.getId();
         }
     }
@@ -355,9 +362,19 @@ public class JobUseCasesAdapter implements JobUseCases {
         if (jobFromDb.isPresent()) {
             jobFromDb.get().setDeleted(true);
             jobRepositoryPort.updateAndSave(jobFromDb.get());
+            recordJobHistory();
             return true;
         }
         return false;
+    }
+
+    /** Note le mouvement de poste ; un echec ici ne doit pas annuler le mouvement. */
+    private void recordJobHistory() {
+        try {
+            jobHistoryPort.sync();
+        } catch (Exception e) {
+            LOGGER.error("Historique des postes non mis a jour", e);
+        }
     }
 
     @Override
@@ -388,6 +405,7 @@ public class JobUseCasesAdapter implements JobUseCases {
                 jobRepositoryPort.updateAndSave(jobDomain);
                 // Poste devenu vacant : ses subordonnes remontent au poste pourvu suivant.
                 refreshSubordinateManagers(jobDomain);
+                recordJobHistory();
                 return true;
             }
         } else {
@@ -428,7 +446,8 @@ public class JobUseCasesAdapter implements JobUseCases {
             // Les subordonnes de ce poste ont desormais ce titulaire pour
             // evaluateur. Le reste de l'organigramme n'est pas modifie.
             refreshSubordinateManagers(jobDomain);
-            
+
+            recordJobHistory();
             return true;
         }
     }

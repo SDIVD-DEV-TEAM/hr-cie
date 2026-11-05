@@ -82,6 +82,7 @@ public class ScheduledTasks {
     private final ScorecardManagerTemplateJpaRepository scorecardManagerTemplateJpaRepository;
     private final ScorecardExpertTemplateJpaRepository scorecardExpertTemplateJpaRepository;
     private final ScorecardManagerAssigner scorecardManagerAssigner;
+    private final com.cie.hr.domain.port.JobHistoryPort jobHistoryPort;
 
     public ScheduledTasks(CampaignJpaRepository campaignJpaRepository,
                           ScorecardJpaRepository scorecardJpaRepository,
@@ -95,7 +96,8 @@ public class ScheduledTasks {
                           LoginAttemptService loginAttemptService,
                           ScorecardManagerTemplateJpaRepository scorecardManagerTemplateJpaRepository,
                           ScorecardExpertTemplateJpaRepository scorecardExpertTemplateJpaRepository,
-                          ScorecardManagerAssigner scorecardManagerAssigner) {
+                          ScorecardManagerAssigner scorecardManagerAssigner,
+                          com.cie.hr.domain.port.JobHistoryPort jobHistoryPort) {
         this.campaignJpaRepository = campaignJpaRepository;
         this.scorecardJpaRepository = scorecardJpaRepository;
         this.statusJpaRepository = statusJpaRepository;
@@ -110,6 +112,20 @@ public class ScheduledTasks {
         this.scorecardManagerTemplateJpaRepository = scorecardManagerTemplateJpaRepository;
         this.scorecardExpertTemplateJpaRepository = scorecardExpertTemplateJpaRepository;
         this.scorecardManagerAssigner = scorecardManagerAssigner;
+        this.jobHistoryPort = jobHistoryPort;
+    }
+
+    /**
+     * Historique des postes, toutes les dix minutes et au demarrage : rattrape
+     * les mouvements faits hors des ecrans (import, base modifiee a la main).
+     */
+    @Scheduled(cron = "0 */10 * * * ?")
+    public void scheduleTaskForJobHistory() {
+        try {
+            jobHistoryPort.sync();
+        } catch (Exception e) {
+            LOGGER.error("Historique des postes non mis a jour", e);
+        }
     }
 
     /**
@@ -169,6 +185,21 @@ public class ScheduledTasks {
      * qui passent en « 1 » et ne sont donc plus candidates ; la cloture ne vise
      * que les « 1 ». Les courriels de demarrage ne partent qu'une fois.</p>
      */
+    /** E-mail de fin de campagne a chaque agent qui avait une fiche. */
+    private void sendCloseCampaignEmails(CampaignEntity campaign) {
+        List<StartCampaignEvent> startCampaignEvents = new ArrayList<>();
+        List<ScorecardEntity> scorecardEntityList = scorecardJpaRepository.findByDeletedFalseAndCampaignId(campaign.getId());
+        scorecardEntityList.forEach(scorecard -> startCampaignEvents.add(new StartCampaignEvent(EmployeeMapper.toEmployeeDomain(scorecard.getAssessed()), ZonedDateTime.now(ZoneId.of("UTC")))));
+        if (!startCampaignEvents.isEmpty()) {
+            LOGGER.info("Send email closeCampaignEvents");
+            try {
+                sendCloseCampaignEmailEventListener.publishListWithParam(campaign.getStartDate(), startCampaignEvents);
+            } catch (MessagingException | UnsupportedEncodingException e) {
+                LOGGER.error("Error when sending email to", e);
+            }
+        }
+    }
+
     @Scheduled(cron = "0 0 0,3,6,9,12,15,18,21 * * ?")
     public void scheduleTaskForCampaignStatusChanges() {
         LOGGER.info("Start scheduler");
@@ -176,12 +207,20 @@ public class ScheduledTasks {
         Optional<CampaignEntity> campaignNotStartedEntity = campaignJpaRepository.findFirstByDeletedFalseAndEndDateLessThanEqualAndStatusCodeNot(new Date(), "2");
         if (campaignNotStartedEntity.isPresent()) {
             LOGGER.info("Find Campaign to close");
+            boolean wasRunning = campaignNotStartedEntity.get().getStatus() != null
+                    && "1".equals(campaignNotStartedEntity.get().getStatus().getCode());
             var statusNotStartedEntity = statusJpaRepository.findByCode("2");
             if (statusNotStartedEntity.isPresent()) {
                 LOGGER.info("Find Closed Status");
                 campaignNotStartedEntity.get().setStatus(statusNotStartedEntity.get());
                 campaignJpaRepository.save(campaignNotStartedEntity.get());
                 closeScorecardsOf(campaignNotStartedEntity.get(), statusNotStartedEntity.get());
+                // Cette etape attrape d'abord toute campagne arrivee a echeance :
+                // l'etape suivante ne trouvait donc plus rien, et l'e-mail de fin
+                // ne partait jamais. Il part ici, pour une campagne qui etait en cours.
+                if (wasRunning) {
+                    sendCloseCampaignEmails(campaignNotStartedEntity.get());
+                }
             }
         }
 
@@ -201,19 +240,7 @@ public class ScheduledTasks {
 
             campaignToClose.forEach(campaign -> closeScorecardsOf(campaign, statusCloseEntity.get()));
 
-            campaignToClose.forEach(campaign -> {
-                List<StartCampaignEvent> startCampaignEvents = new ArrayList<>();
-                List<ScorecardEntity> scorecardEntityList = scorecardJpaRepository.findByDeletedFalseAndCampaignId(campaign.getId());
-                scorecardEntityList.forEach(scorecard -> startCampaignEvents.add(new StartCampaignEvent(EmployeeMapper.toEmployeeDomain(scorecard.getAssessed()), ZonedDateTime.now(ZoneId.of("UTC")))));
-                if (!startCampaignEvents.isEmpty()) {
-                    LOGGER.info("Send email closeCampaignEvents");
-                    try {
-                        sendCloseCampaignEmailEventListener.publishListWithParam(campaign.getStartDate(), startCampaignEvents);
-                    } catch (MessagingException | UnsupportedEncodingException e) {
-                        LOGGER.error("Error when sending email to", e);
-                    }
-                }
-            });
+            campaignToClose.forEach(this::sendCloseCampaignEmails);
         }
 
         // Ouvrir, une fois seulement les clotures faites.
@@ -432,8 +459,10 @@ public class ScheduledTasks {
      * eu lieu, elle constate que la campagne est finie.</p>
      */
     private void closeScorecardsOf(CampaignEntity campaign, StatusEntity closedStatus) {
+        // Les fiches archivees (depart, changement de modele) sont cloturees
+        // aussi : sinon elles gardaient leur ancien statut apres la campagne.
         List<ScorecardEntity> toClose = scorecardJpaRepository
-                .findByDeletedFalseAndCampaignId(campaign.getId())
+                .findAllByCampaignId(campaign.getId())
                 .stream()
                 .filter(scorecard -> scorecard.getStatus() == null
                         || !"2".equals(scorecard.getStatus().getCode()))
@@ -469,6 +498,7 @@ public class ScheduledTasks {
     @EventListener(ApplicationReadyEvent.class)
     public void onApplicationReady() {
         LOGGER.info("Application démarrée - Lancement des tâches initiales");
+        scheduleTaskForJobHistory();
         try {
             scheduleTaskForCampaignStatusChanges();
         } catch (Exception e) {

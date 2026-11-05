@@ -80,6 +80,8 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
 
     private final EmployeeDeparturePort employeeDeparturePort;
 
+    private final JobHistoryPort jobHistoryPort;
+
     public EmployeeUseCaseAdapter(EmployeeRepositoryPort employeeRepository, DelegationRepositoryPort delegationRepositoryPort,
                                   ProfileRepositoryPort profileRepositoryPort, JobRepositoryPort jobRepositoryPort,
                                   CustomAuthenticationManager authenticatePort, DerogationRepositoryPort derogationRepositoryPort,
@@ -90,7 +92,8 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
                                   ScorecardUtils scorecardUtils, LoginAttemptService loginAttemptService,
                                   PasswordResetRequestLimiter passwordResetRequestLimiter,
                                   JobUseCases jobUseCases,
-                                  EmployeeDeparturePort employeeDeparturePort) {
+                                  EmployeeDeparturePort employeeDeparturePort,
+                                  JobHistoryPort jobHistoryPort) {
         this.employeeRepository = employeeRepository;
         this.delegationRepositoryPort = delegationRepositoryPort;
         this.profileRepositoryPort = profileRepositoryPort;
@@ -108,6 +111,7 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
         this.passwordResetRequestLimiter = passwordResetRequestLimiter;
         this.jobUseCases = jobUseCases;
         this.employeeDeparturePort = employeeDeparturePort;
+        this.jobHistoryPort = jobHistoryPort;
     }
 
     @Override
@@ -199,6 +203,11 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
         if (job != null) {
             job.setEmployeeId(employee);
             jobRepositoryPort.updateAndSave(job);
+            try {
+                jobHistoryPort.sync();
+            } catch (Exception e) {
+                LOGGER.error("Historique des postes non mis a jour", e);
+            }
         }
 
 
@@ -866,12 +875,16 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
                 employeeRepository.updateAndSave(employeeDomain);
 
                 // Retour d'un employe supprime : ses fiches archivees au depart
-                // reviennent, notes comprises, pour les campagnes en cours ou a
-                // venir. Son poste, lui, est a lui reattribuer.
+                // reviennent, notes comprises. Toutes les campagnes : une campagne
+                // cloturee pendant son absence garde sa fiche, qu'il doit retrouver.
+                // Une fiche n'est rendue que s'il n'en a pas d'active pour la campagne.
                 if (wasDeleted) {
-                    campaignRepositoryPort.findByStatusCodeIn(List.of("0", "1")).forEach(campaign ->
+                    campaignRepositoryPort.findByStatusCodeIn(List.of("0", "1", "2")).forEach(campaign ->
                             scoreCardRepositoryPort.restoreLastArchived(employeeDomain.id(), campaign.getId()));
-                    restorePreviousJob(employeeDomain);
+                    // La RH a choisi a la reactivation s'il reprend son poste.
+                    if (command.restoreJob()) {
+                        restorePreviousJob(employeeDomain);
+                    }
                 }
                 LOGGER.info("Employee {} is reactivated", employeeDomain);
                 loginAttemptService.evictUserFromLoginAttemptCache(employeeDomain.email());

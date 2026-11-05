@@ -33,7 +33,8 @@ import com.cie.hr.infrastructure.entity.ScorecardEntity;
 import com.cie.hr.infrastructure.mapper.DisputesMapper;
 import com.cie.hr.infrastructure.repository.CampaignJpaRepository;
 import com.cie.hr.infrastructure.repository.DelegationJpaRepository;
-import com.cie.hr.infrastructure.repository.EmployeeDepartureJpaRepository;
+import com.cie.hr.infrastructure.repository.EmployeeDepartureJpaRepository;
+import com.cie.hr.infrastructure.repository.EmployeeJobHistoryJpaRepository;
 import com.cie.hr.infrastructure.repository.DerogationJpaRepository;
 import com.cie.hr.infrastructure.repository.DisputesJpaRepository;
 import com.cie.hr.infrastructure.repository.EmployeeJpaRepository;
@@ -41,6 +42,7 @@ import com.cie.hr.infrastructure.repository.JobJpaRepository;
 import com.cie.hr.infrastructure.repository.ScoreRangeJpaRepository;
 import com.cie.hr.infrastructure.repository.ScorecardJpaRepository;
 import com.cie.hr.infrastructure.service.viewmodel.DashboardStat;
+import com.cie.hr.infrastructure.service.viewmodel.DeactivatedEmployeeVm;
 import com.cie.hr.infrastructure.service.viewmodel.DelegationHistoryVm;
 import com.cie.hr.infrastructure.service.viewmodel.DisputeOnlyVm;
 import com.cie.hr.infrastructure.service.viewmodel.EmployeeListVm;
@@ -76,6 +78,7 @@ public class EmployeeQuery {
 
     private final DelegationJpaRepository delegationJpaRepository;
     private final EmployeeDepartureJpaRepository employeeDepartureJpaRepository;
+    private final EmployeeJobHistoryJpaRepository employeeJobHistoryJpaRepository;
 
     private final JobJpaRepository jobJpaRepository;
 
@@ -97,7 +100,8 @@ public class EmployeeQuery {
                          ScoreRangeJpaRepository scoreRangeJpaRepository,
                          DisputesJpaRepository disputesJpaRepository,
                          DerogationJpaRepository derogationJpaRepository,
-                         EmployeeDepartureJpaRepository employeeDepartureJpaRepository) {
+                         EmployeeDepartureJpaRepository employeeDepartureJpaRepository,
+                         EmployeeJobHistoryJpaRepository employeeJobHistoryJpaRepository) {
         this.employeeJpaRepository = employeeJpaRepository;
         this.scorecardJpaRepository = scorecardJpaRepository;
         this.customAuthenticationManager = customAuthenticationManager;
@@ -108,6 +112,7 @@ public class EmployeeQuery {
         this.disputesJpaRepository = disputesJpaRepository;
         this.derogationJpaRepository = derogationJpaRepository;
         this.employeeDepartureJpaRepository = employeeDepartureJpaRepository;
+        this.employeeJobHistoryJpaRepository = employeeJobHistoryJpaRepository;
     }
 
     public Optional<EmployeeVm> employeeDetail(UUID id) {
@@ -123,9 +128,25 @@ public class EmployeeQuery {
     }
 
     /** Employes desactives (supprimes) : leur poste a ete libere au depart. */
-    public List<EmployeeVm> deactivatedEmployees() {
+    public List<DeactivatedEmployeeVm> deactivatedEmployees() {
         return employeeJpaRepository.findAllByDeletedTrueOrderByLastnameAscFirstnameAsc().stream()
-                .map(employee -> createEmployeeVm(employee, null, null))
+                .map(employee -> {
+                    var previousJob = employeeDepartureJpaRepository
+                            .findFirstByEmployeeIdOrderByCreatedDesc(employee.getId())
+                            .flatMap(departure -> jobJpaRepository.findById(departure.getJobId()));
+                    boolean available = previousJob
+                            .map(job -> !job.isDeleted() && job.getEmployee() == null)
+                            .orElse(false);
+                    return new DeactivatedEmployeeVm(
+                            employee.getId(),
+                            employee.getLastname(),
+                            employee.getFirstname(),
+                            employee.getEmployeeNumber(),
+                            employee.getEmail(),
+                            new ProfileVm(employee.getProfile().getId(), employee.getProfile().getName()),
+                            previousJob.map(JobEntity::getTitle).orElse(null),
+                            available);
+                })
                 .toList();
     }
 
@@ -778,6 +799,20 @@ public class EmployeeQuery {
                         .map(departure -> java.util.Date.from(departure.getCreated()))
                         .orElse(null)
                 : null;
+        // Periodes ou il occupait un poste. Vide si l'historique ne connait pas
+        // cet agent (mouvements anterieurs a sa mise en place) : on s'en tient
+        // alors aux regles ci-dessous.
+        var periods = withoutJob
+                ? employeeJobHistoryJpaRepository.findAllByEmployeeId(employee.get().getId())
+                : List.<com.cie.hr.infrastructure.entity.EmployeeJobHistoryEntity>of();
+        // Debut de ce que l'historique sait de lui. Une periode sans date de
+        // debut veut dire « en poste avant l'historique » : tout est connu.
+        // Sinon, ce qui precede sa premiere periode est inconnu, et une
+        // campagne terminee avant n'est pas cachee faute de preuve.
+        java.time.Instant trackedSince = periods.isEmpty() || periods.stream().anyMatch(p -> p.getStartedAt() == null)
+                ? null
+                : periods.stream().map(com.cie.hr.infrastructure.entity.EmployeeJobHistoryEntity::getStartedAt)
+                        .min(java.time.Instant::compareTo).orElse(null);
         Map<UUID, ScorecardEntity> byCampaign = new LinkedHashMap<>();
         for (ScorecardEntity scorecard : scorecardJpaRepository.findAllByAssessedIdOrderByCreatedDesc(employee.get().getId())) {
             var campaign = scorecard.getCampaign();
@@ -791,6 +826,26 @@ public class EmployeeQuery {
             if (departedAt != null && campaign.getStartDate() != null && campaign.getStartDate().after(departedAt)) {
                 continue;
             }
+            // Sans poste, pas de fiche dans la campagne en cours : il ne garde
+            // que celles du temps ou il avait un poste. Exception : le compte
+            // desactive voit la campagne en cours si elle a commence avant son
+            // depart — il l'a commencee en poste — avec le statut de sa fiche.
+            boolean startedBeforeDeparture = employee.get().isDeleted() && departedAt != null
+                    && campaign.getStartDate() != null && !campaign.getStartDate().after(departedAt);
+            if (withoutJob && "1".equals(campaign.getStatus().getCode()) && !startedBeforeDeparture) {
+                continue;
+            }
+            // Seulement les campagnes tenues pendant qu'il avait un poste, pour
+            // la partie que l'historique connait.
+            boolean beforeTracking = trackedSince != null && campaign.getEndDate() != null
+                    && !campaign.getEndDate().toInstant().isAfter(trackedSince);
+            if (!periods.isEmpty() && !beforeTracking && periods.stream().noneMatch(period ->
+                    (period.getStartedAt() == null || campaign.getEndDate() == null
+                            || period.getStartedAt().isBefore(campaign.getEndDate().toInstant()))
+                    && (period.getEndedAt() == null || campaign.getStartDate() == null
+                            || period.getEndedAt().isAfter(campaign.getStartDate().toInstant())))) {
+                continue;
+            }
             UUID campaignId = scorecard.getCampaign().getId();
             ScorecardEntity kept = byCampaign.get(campaignId);
             if (kept == null || (kept.isDeleted() && !scorecard.isDeleted())) {
@@ -800,7 +855,8 @@ public class EmployeeQuery {
         return byCampaign.values().stream()
                 .sorted(Comparator.comparing((ScorecardEntity s) -> s.getCampaign().getEndDate(),
                         Comparator.nullsLast(Comparator.reverseOrder())))
-                .map(scorecard -> getEmployeePerformanceVm(scorecard, false))
+                .map(scorecard -> getEmployeePerformanceVm(scorecard, false, false,
+                        historicalJobTitle(employee.get().getId(), scorecard.getCampaign())))
                 .toList();
     }
 
@@ -1043,6 +1099,34 @@ public class EmployeeQuery {
     }
 
     private EmployeePerformanceVm getEmployeePerformanceVm(ScorecardEntity scorecard, boolean withDelegationHistory) {
+        return getEmployeePerformanceVm(scorecard, withDelegationHistory, true, null);
+    }
+
+    /**
+     * Intitule du poste occupe pendant une campagne, d'apres l'historique des
+     * postes. Vide si l'historique ne couvre pas cette periode.
+     */
+    private String historicalJobTitle(UUID employeeId, CampaignEntity campaign) {
+        return employeeJobHistoryJpaRepository.findAllByEmployeeId(employeeId).stream()
+                .filter(period -> period.getStartedAt() != null || period.getEndedAt() != null)
+                .filter(period -> (period.getStartedAt() == null || campaign.getEndDate() == null
+                        || period.getStartedAt().isBefore(campaign.getEndDate().toInstant()))
+                        && (period.getEndedAt() == null || campaign.getStartDate() == null
+                        || period.getEndedAt().isAfter(campaign.getStartDate().toInstant())))
+                .findFirst()
+                .flatMap(period -> jobJpaRepository.findById(period.getJobId()))
+                .map(JobEntity::getTitle)
+                .orElse(null);
+    }
+
+    /**
+     * @param useCurrentJob    sans poste enregistre sur la fiche, reprendre le
+     *                         poste actuel de l'agent (listes de la campagne) ;
+     *                         sinon, s'en tenir a `historicalJob`
+     * @param historicalJob    poste occupe pendant la campagne, s'il est connu
+     */
+    private EmployeePerformanceVm getEmployeePerformanceVm(ScorecardEntity scorecard, boolean withDelegationHistory,
+                                                           boolean useCurrentJob, String historicalJob) {
         JobEntity findEmployeeJob = jobJpaRepository.findFirstByEmployeeIdAndDeletedFalseOrderByCreatedDesc(scorecard.getAssessed().getId()).orElse(null);
         // La delegation en cours : le menu de la fiche ne doit pas proposer de
         // deleguer une fiche deja confiee, ce que le serveur refuserait.
@@ -1060,9 +1144,10 @@ public class EmployeeQuery {
                 scorecard.getAssessed().getEmployeeNumber(),
                 scorecard.getAssessed().getId(),
                 scorecard.getAssessed().getEmail(),
-                scorecard.getJob() == null ? findEmployeeJob == null ? null :
-                        findEmployeeJob.getTitle() :
-                        scorecard.getJob().getTitle(),
+                scorecard.getJob() != null && scorecard.getJob().getTitle() != null
+                        ? scorecard.getJob().getTitle()
+                        : !useCurrentJob ? historicalJob
+                        : findEmployeeJob == null ? null : findEmployeeJob.getTitle(),
                 scorecard.getStatus().getId(),
                 scorecard.getStatus().getName(),
                 scorecard.getExpertTemplate() == null ? scorecard.getManagerTemplate().note() :

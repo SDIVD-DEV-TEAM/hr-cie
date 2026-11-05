@@ -94,6 +94,9 @@ public interface ScorecardJpaRepository extends JpaRepository<ScorecardEntity, U
 
     List<ScorecardEntity> findFirst3ByDeletedFalseAndAssessedIdOrderByCampaignEndDateDesc(UUID id);
 
+    /** Toutes les fiches d'une campagne, archivees comprises. */
+    List<ScorecardEntity> findAllByCampaignId(UUID campaignId);
+
     /** Toutes les fiches d'un employe, archivees comprises, les plus recentes d'abord. */
     List<ScorecardEntity> findAllByAssessedIdOrderByCreatedDesc(UUID assessedId);
 
