@@ -861,8 +861,50 @@ public class EmployeeQuery {
     }
 
     /**
+     * Les fiches que l'agent connecte a notees, en lecture seule.
+     *
+     * Sert aux comptes qui n'ont plus la page Evaluation — desactives, ou
+     * reactives sans poste : un evaluateur garde la trace de ce qu'il a note.
+     * Une fiche notee garde son evaluateur (la mise a jour nocturne ne touche
+     * que les fiches non commencees) : `manager_id` suffit, fiches archivees
+     * comprises. Une seule fiche par evalue et par campagne.
+     */
+    public List<EmployeePerformanceVm> myEvaluatedScorecards() {
+        var currentUser = customAuthenticationManager.getCurrentUser();
+        if (currentUser == null || currentUser.isEmpty()) {
+            throw new InfrastructureException("Cet utilisateur n'existe pas");
+        }
+        var employee = employeeJpaRepository.findByEmailAndDeletedFalse(currentUser)
+                .or(() -> employeeJpaRepository.findFirstByEmailAndDeletedTrueOrderByCreatedDesc(currentUser));
+        if (employee.isEmpty()) {
+            return new ArrayList<>();
+        }
+        Map<String, ScorecardEntity> byAssessedAndCampaign = new LinkedHashMap<>();
+        for (ScorecardEntity scorecard : scorecardJpaRepository.findAllByManagerId(employee.get().getId())) {
+            var campaign = scorecard.getCampaign();
+            if (scorecard.getAssessed() == null || scorecard.getEvaluated_at() == null
+                    || campaign == null || campaign.isDeleted()
+                    || campaign.getStatus() == null || "0".equals(campaign.getStatus().getCode())) {
+                continue;
+            }
+            String key = scorecard.getAssessed().getId() + "/" + campaign.getId();
+            ScorecardEntity kept = byAssessedAndCampaign.get(key);
+            if (kept == null || (kept.isDeleted() && !scorecard.isDeleted())) {
+                byAssessedAndCampaign.put(key, scorecard);
+            }
+        }
+        return byAssessedAndCampaign.values().stream()
+                .sorted(Comparator.comparing((ScorecardEntity s) -> s.getCampaign().getEndDate(),
+                        Comparator.nullsLast(Comparator.reverseOrder())))
+                .map(scorecard -> getEmployeePerformanceVm(scorecard, false, false,
+                        historicalJobTitle(scorecard.getAssessed().getId(), scorecard.getCampaign())))
+                .toList();
+    }
+
+    /**
      * Le contenu d'une fiche de l'agent connecte, en lecture seule. Refuse
-     * toute fiche dont il n'est pas l'evalue ; ne depend pas de son poste.
+     * toute fiche dont il n'est ni l'evalue ni l'evaluateur ; ne depend pas
+     * de son poste.
      */
     public Object myScorecardDetails(UUID scorecardId) {
         var currentUser = customAuthenticationManager.getCurrentUser();
@@ -870,7 +912,8 @@ public class EmployeeQuery {
                 .or(() -> employeeJpaRepository.findFirstByEmailAndDeletedTrueOrderByCreatedDesc(currentUser))
                 .orElseThrow(() -> new InfrastructureException("Cet utilisateur n'existe pas"));
         var scorecard = scorecardJpaRepository.findById(scorecardId)
-                .filter(s -> s.getAssessed() != null && s.getAssessed().getId().equals(employee.getId()))
+                .filter(s -> (s.getAssessed() != null && s.getAssessed().getId().equals(employee.getId()))
+                        || (s.getManager() != null && s.getManager().getId().equals(employee.getId())))
                 .orElseThrow(() -> new InfrastructureException("Cette fiche n'est pas la vôtre"));
         return scorecard.getManagerTemplate() != null ? scorecard.getManagerTemplate() : scorecard.getExpertTemplate();
     }

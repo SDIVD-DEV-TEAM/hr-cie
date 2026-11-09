@@ -31,7 +31,8 @@ import static org.springframework.http.HttpStatus.OK;
 public class JwtAuthorizationFilter extends OncePerRequestFilter {
     /** Ce qu'un compte desactive peut encore appeler. */
     private static final java.util.Set<String> DEACTIVATED_ALLOWED_PATHS = java.util.Set.of(
-            "/api/employee/my-scorecards");
+            "/api/employee/my-scorecards",
+            "/api/employee/my-evaluated-scorecards");
 
     private final JWTTokenProvider jwtTokenProvider;
 

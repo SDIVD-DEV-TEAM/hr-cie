@@ -98,6 +98,12 @@ public class EmployeeController {
         return handleRequestResponse.handleRequest(employeeQuery::myScorecards);
     }
 
+    @GetMapping("/my-evaluated-scorecards")
+    @Operation(description = "Fiches notees par l'agent connecte (consultation seule)")
+    ResponseEntity<BaseResponseEntity<Object>> myEvaluatedScorecards() {
+        return handleRequestResponse.handleRequest(employeeQuery::myEvaluatedScorecards);
+    }
+
     @GetMapping("/my-scorecards/{scorecardId}")
     @Operation(description = "Contenu d'une fiche de l'agent connecte (consultation seule)")
     ResponseEntity<BaseResponseEntity<Object>> myScorecardDetails(@PathVariable("scorecardId") UUID scorecardId) {

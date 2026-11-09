@@ -827,6 +827,9 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
      * Rend a un employe reactive le poste qu'il occupait a son depart, si ce
      * poste existe encore et qu'il est vacant. Sinon, la RH lui en choisit un.
      */
+    static final String PREVIOUS_JOB_NOT_AVAILABLE =
+            "Son ancien poste n'est plus libre : il vient d'être attribué à quelqu'un d'autre ou supprimé.";
+
     private void restorePreviousJob(EmployeeDomain employee) {
         if (jobRepositoryPort.findByEmployeeId(employee.id()).isPresent()) {
             return;
@@ -846,6 +849,22 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
 
     @Override
     public Boolean reactivateEmployee(ReactivateUserCommand command) {
+        // Reprise du poste demandee : le poste est verifie AVANT toute
+        // modification. La liste affichee a la RH peut dater ; si le poste a
+        // ete attribue entre-temps, on refuse avec un message clair au lieu de
+        // reactiver sans poste en annoncant le contraire. Hors du `try`, qui
+        // reduirait toute erreur a un simple `false`.
+        if (command.restoreJob() && !checkRHEmployee.employeeIsNotRH()) {
+            var toReactivate = employeeRepository.findById(command.employeeId());
+            if (toReactivate.isPresent() && toReactivate.get().isDeleted()) {
+                var previousJobId = employeeDeparturePort.lastJobOf(toReactivate.get().id());
+                if (previousJobId.isPresent() && jobRepositoryPort.findById(previousJobId.get())
+                        .filter(job -> !job.isDeleted() && job.getEmployeeId() == null)
+                        .isEmpty()) {
+                    throw new ApplicationException(PREVIOUS_JOB_NOT_AVAILABLE);
+                }
+            }
+        }
         try {
             command.checkValidity();
             var currentUser = authenticatePort.getCurrentUser();
