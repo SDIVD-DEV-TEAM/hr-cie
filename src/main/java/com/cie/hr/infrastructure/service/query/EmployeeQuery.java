@@ -32,8 +32,8 @@ import com.cie.hr.infrastructure.entity.ScoreRangeEntity;
 import com.cie.hr.infrastructure.entity.ScorecardEntity;
 import com.cie.hr.infrastructure.mapper.DisputesMapper;
 import com.cie.hr.infrastructure.repository.CampaignJpaRepository;
-import com.cie.hr.infrastructure.repository.DelegationJpaRepository;
-import com.cie.hr.infrastructure.repository.EmployeeDepartureJpaRepository;
+import com.cie.hr.infrastructure.repository.DelegationJpaRepository;
+import com.cie.hr.infrastructure.repository.EmployeeDepartureJpaRepository;
 import com.cie.hr.infrastructure.repository.EmployeeJobHistoryJpaRepository;
 import com.cie.hr.infrastructure.repository.DerogationJpaRepository;
 import com.cie.hr.infrastructure.repository.DisputesJpaRepository;
@@ -293,6 +293,23 @@ public class EmployeeQuery {
                         if (!findScorecards.isEmpty()) {
                             findScorecards.forEach(scorecard -> employeeListVms.add(getEmployeePerformanceVm(scorecard)));
                         }
+                    }
+                } else {
+                    // Aucune campagne en cours : l'agent doit quand meme
+                    // retrouver ses fiches des campagnes passees. La lecture
+                    // ci-dessus (toutes ses fiches hors campagnes non
+                    // demarrees) n'etait faite QUE pendant une campagne en
+                    // cours ; entre deux campagnes, « Mes performances »
+                    // restait vide. La vue RH, elle, ne change pas : ses
+                    // campagnes closes se consultent dans « Campagnes
+                    // precedentes ».
+                    String profileCode = currentEmployee.getProfile().getCode();
+                    boolean isRhView = profileCode.equals("RH")
+                            || (profileCode.equals("RHU") && userType.equals("RH"));
+                    if (!isRhView) {
+                        scorecardJpaRepository
+                                .findAllByDeletedFalseAndAssessedIdAndCampaignStatusNameNot(currentEmployee.getId(), "notStarted")
+                                .forEach(scorecard -> employeeListVms.add(getEmployeePerformanceVm(scorecard)));
                     }
                 }
 
