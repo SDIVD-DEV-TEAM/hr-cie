@@ -31,6 +31,7 @@ import com.cie.hr.domain.entity.Campaign;
 import com.cie.hr.domain.entity.EmployeeDomain;
 import com.cie.hr.domain.entity.Grade;
 import com.cie.hr.domain.entity.Job;
+import com.cie.hr.domain.valueobject.JobEmbedded;
 import com.cie.hr.domain.entity.NoteDistribution;
 import com.cie.hr.domain.entity.Organization;
 import com.cie.hr.domain.entity.ScorecardDomain;
@@ -209,6 +210,7 @@ public class JobUseCasesAdapter implements JobUseCases {
                                 .campaign(campaign)
                                 .status(startStatus.get())
                                 .assessed(newJob.getEmployeeId())
+                                .job(jobSnapshot(newJob))
                                 .scorecardForManagerForm(null)
                                 .scorecardForExpert(evaluationScorecardExpert)
                                 .manager(null)
@@ -231,6 +233,7 @@ public class JobUseCasesAdapter implements JobUseCases {
                                 .campaign(campaign)
                                 .status(startStatus.get())
                                 .assessed(newJob.getEmployeeId())
+                                .job(jobSnapshot(newJob))
                                 .scorecardForExpert(null)
                                 .scorecardForManagerForm(evaluationScorecardManager)
                                 .manager(null)
@@ -337,7 +340,7 @@ public class JobUseCasesAdapter implements JobUseCases {
             // Ensure scorecard exists for the employee if added/modified during an active campaign
             if (jobRefreshed.getEmployeeId() != null) {
                 replaceScorecardsForNewJob(jobRefreshed.getEmployeeId().id(), jobRefreshed.getGrade().getCode());
-                createScorecardForEmployee(jobRefreshed.getEmployeeId(), jobRefreshed.getGrade().getCode());
+                createScorecardForEmployee(jobRefreshed.getEmployeeId(), jobRefreshed.getGrade().getCode(), jobRefreshed);
                 // La fiche qui vient d'etre creee recoit elle aussi son evaluateur.
                 updateScorecardManager(jobRefreshed.getEmployeeId(), jobRefreshed);
             }
@@ -438,7 +441,7 @@ public class JobUseCasesAdapter implements JobUseCases {
             // bon modele est creee. Vaut aussi pour la fiche gardee apres un
             // retrait de poste.
             replaceScorecardsForNewJob(employee.get().id(), jobDomain.getGrade().getCode());
-            createScorecardForEmployee(employee.get(), jobDomain.getGrade().getCode());
+            createScorecardForEmployee(employee.get(), jobDomain.getGrade().getCode(), jobDomain);
             
             // Mettre à jour le manager dans les scorecards actives de l'employé
             updateScorecardManager(employee.get(), jobDomain);
@@ -582,6 +585,25 @@ public class JobUseCasesAdapter implements JobUseCases {
         return scorecard.status() != null && "2".equals(scorecard.status().getCode());
     }
 
+    /**
+     * La copie du poste gardee dans la fiche (intitule, code, direction, grade),
+     * comme au lancement d'une campagne : sans elle, la liste des fiches
+     * affiche « — » a la place du poste.
+     */
+    private static JobEmbedded jobSnapshot(Job job) {
+        if (job == null) {
+            return null;
+        }
+        var organization = job.getOrganizationId();
+        return new JobEmbedded(
+                job.getTitle(),
+                job.getCode(),
+                organization == null ? null : organization.getName(),
+                job.getGrade() == null ? null : job.getGrade().getName(),
+                organization == null || organization.getType() == null ? null : organization.getType().getName()
+        );
+    }
+
     /** La fiche suit le modele qu'appelle ce grade : expert pour CE, manager sinon. */
     private static boolean matchesGrade(ScorecardDomain scorecard, String gradeCode) {
         boolean expertGrade = "CE".equals(gradeCode);
@@ -604,7 +626,7 @@ public class JobUseCasesAdapter implements JobUseCases {
                         }));
     }
 
-    private void createScorecardForEmployee(EmployeeDomain employee, String grade) {
+    private void createScorecardForEmployee(EmployeeDomain employee, String grade, Job job) {
         var campaigns = getNotStartedAndRunningCampaign();
         campaigns.forEach(campaign -> {
             
@@ -629,6 +651,7 @@ public class JobUseCasesAdapter implements JobUseCases {
                             .campaign(campaign)
                             .status(startStatus.get())
                             .assessed(employee)
+                            .job(jobSnapshot(job))
                             .scorecardForManagerForm(null)
                             .scorecardForExpert(evaluationScorecardExpert)
                             .manager(null)
@@ -649,6 +672,7 @@ public class JobUseCasesAdapter implements JobUseCases {
                             .campaign(campaign)
                             .status(startStatus.get())
                             .assessed(employee)
+                            .job(jobSnapshot(job))
                             .scorecardForExpert(null)
                             .scorecardForManagerForm(evaluationScorecardManager)
                             .manager(null)

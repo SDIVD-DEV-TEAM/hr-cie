@@ -42,7 +42,9 @@ public class EmailService implements EmailServicePort {
 
     @Override
     public void sendEmail(String to, String subject, String token, String templateName, String name) throws MessagingException, UnsupportedEncodingException {
-        sendEmailHelper(to, subject, templateName, name, Map.of("token", token));
+        // `url` : le lien de l'application, affiche par les mails qui le prevoient
+        // (debut de campagne) ; les autres modeles l'ignorent.
+        sendEmailHelper(to, subject, templateName, name, Map.of("token", token, "url", environment.getProperty("app.url.base", "https://evaluation-manager.dctd-cie.com/")));
     }
 
     @Override
