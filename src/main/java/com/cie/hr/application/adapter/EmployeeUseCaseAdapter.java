@@ -914,4 +914,42 @@ public class EmployeeUseCaseAdapter implements EmployeeUseCases {
         }
         return false;
     }
+
+    /**
+     * Rouvre la connexion d'un compte bloque apres cinq mots de passe faux.
+     *
+     * <p>Rien d'autre n'est touche : le compte n'est pas parti, il garde son
+     * poste et ses fiches. C'est ce qui distingue ce deblocage d'une
+     * reactivation, laquelle rend un poste et restaure des fiches archivees.</p>
+     *
+     * <p>Les deux etages du verrou sont leves ensemble : le drapeau en base,
+     * que Spring relit a chaque connexion, et le compteur en memoire, sans quoi
+     * les cinq echecs deja enregistres rebloqueraient le compte au premier
+     * essai suivant.</p>
+     *
+     * <p>Hors du {@code try} de la reactivation : une erreur doit remonter avec
+     * son message, pas etre reduite a un {@code false} muet.</p>
+     */
+    @Override
+    public Boolean unlockEmployee(UnlockUserCommand command) {
+        command.checkValidity();
+
+        if (checkRHEmployee.employeeIsNotRH()) {
+            throw new ApplicationException("Vous n'avez pas le droit pour effectuer cette action");
+        }
+
+        var employee = employeeRepository.findById(command.employeeId())
+                .orElseThrow(() -> new ApplicationException("Cet employé n'existe pas"));
+
+        if (employee.isNotLocked()) {
+            throw new ApplicationException("Ce compte n'est pas bloqué");
+        }
+
+        employee.setLocked(true);
+        employeeRepository.updateAndSave(employee);
+        loginAttemptService.evictUserFromLoginAttemptCache(employee.email());
+
+        LOGGER.info("Compte {} debloque par la DRH", employee.email());
+        return true;
+    }
 }

@@ -14,4 +14,13 @@ public interface LoginAttemptChecker {
 
     boolean isBlocked(String username);
 
+    /**
+     * Essais encore possibles avant le blocage, le dernier echec compris.
+     *
+     * <p>Sert a prevenir l'agent avant qu'il ne soit enferme dehors : sans ce
+     * decompte, il decouvrait le blocage en le declenchant.</p>
+     *
+     * @return 0 des que le compte est bloque
+     */
+    int remainingAttempts(String username);
 }

@@ -10,6 +10,7 @@ import com.cie.hr.common.exception.ApplicationException;
 import com.cie.hr.common.exception.DomainException;
 import com.cie.hr.common.exception.InfrastructureException;
 import com.cie.hr.common.security.model.CustomUser;
+import com.cie.hr.common.security.port.LoginAttemptChecker;
 import com.cie.hr.common.security.utility.JWTTokenProvider;
 import com.cie.hr.domain.entity.EmployeeDomain;
 import com.cie.hr.domain.entity.Job;
@@ -69,15 +70,49 @@ public class AuthenticationController {
 
     private final ObjectMapper objectMapper;
 
+    private final LoginAttemptChecker loginAttemptChecker;
+
     private final Logger LOGGER = LoggerFactory.getLogger(getClass());
 
-    public AuthenticationController(EmployeeUseCases employeeUseCases, EmployeeRepositoryPort employeeRepository, JobRepositoryPort jobRepositoryPort, HandleRequestResponse handleRequestResponse, JWTTokenProvider jwtTokenProvider) {
+    /** En dessous de ce seuil, on previent l'agent du blocage qui approche. */
+    private static final int SEUIL_AVERTISSEMENT = 2;
+
+    public AuthenticationController(EmployeeUseCases employeeUseCases, EmployeeRepositoryPort employeeRepository, JobRepositoryPort jobRepositoryPort, HandleRequestResponse handleRequestResponse, JWTTokenProvider jwtTokenProvider, LoginAttemptChecker loginAttemptChecker) {
         this.employeeUseCases = employeeUseCases;
         this.employeeRepository = employeeRepository;
         this.jobRepositoryPort = jobRepositoryPort;
         this.handleRequestResponse = handleRequestResponse;
         this.jwtTokenProvider = jwtTokenProvider;
+        this.loginAttemptChecker = loginAttemptChecker;
         objectMapper = new ObjectMapper();
+    }
+
+    /**
+     * Le message rendu apres un mot de passe refuse.
+     *
+     * <p>Les deux premiers echecs ne disent rien de plus qu'une erreur : la
+     * plupart sont de simples fautes de frappe. A partir du troisieme, l'agent
+     * est averti de ce qui l'attend et oriente vers la reinitialisation, qui
+     * evite le blocage. Sans cela, il decouvrait la limite en la franchissant,
+     * et il faut alors la DRH pour rouvrir le compte.</p>
+     *
+     * <p>Le decompte ne distingue pas une adresse inconnue d'un mot de passe
+     * faux : il est tire du seul compteur d'echecs, donc il n'apprend a
+     * personne si un compte existe.</p>
+     */
+    private String messageEchecConnexion(String email) {
+        int restantes = loginAttemptChecker.remainingAttempts(email);
+
+        if (restantes <= 0) {
+            return "Votre compte est bloqué. Contactez les Ressources Humaines pour le faire rouvrir.";
+        }
+        if (restantes <= SEUIL_AVERTISSEMENT) {
+            String essais = restantes == 1 ? "1 tentative" : restantes + " tentatives";
+            return "Mot de passe incorrect. Il vous reste " + essais
+                    + " avant le blocage de votre compte. Si vous avez un doute, utilisez"
+                    + " « Mot de passe oublié » plutôt que de réessayer.";
+        }
+        return "Login ou mot de passe incorrect";
     }
 
     @PostMapping("/sign-in")
@@ -87,7 +122,11 @@ public class AuthenticationController {
             var loginEmployee = command.execute(employeeUseCases);
 
             if (loginEmployee == null) {
-                return new ResponseEntity<>(new BaseResponseEntity<>(HttpStatus.UNAUTHORIZED.value(), "Login ou mot de passe incorrect", true, null, null), HttpStatus.UNAUTHORIZED);
+                // Meme normalisation que l'authentification, sans quoi le
+                // compteur serait lu sous une autre cle que celle ou il a ete
+                // incremente, et le decompte annoncerait toujours le maximum.
+                String email = command.email() == null ? "" : command.email().strip().toLowerCase();
+                return new ResponseEntity<>(new BaseResponseEntity<>(HttpStatus.UNAUTHORIZED.value(), messageEchecConnexion(email), true, null, null), HttpStatus.UNAUTHORIZED);
             } else {
                 var loginUser = EmployeeDomain.newBuilder()
                         .email(loginEmployee.email())

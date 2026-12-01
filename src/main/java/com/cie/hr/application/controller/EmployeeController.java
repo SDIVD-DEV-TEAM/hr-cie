@@ -330,4 +330,14 @@ public class EmployeeController {
             return command.execute(employeeUseCases);
         });
     }
+
+    @PatchMapping("/unlock-employee/{employeeId}")
+    @Operation(description = "Debloquer un compte ferme apres cinq mots de passe faux")
+    ResponseEntity<BaseResponseEntity<Object>> unlockEmployee(@PathVariable("employeeId") UUID employeeId) {
+        return handleRequestResponse.handleRequest(() -> {
+            UnlockUserCommand command = new UnlockUserCommand(employeeId);
+            LOGGER.info("UnlockUserCommand {}", command);
+            return command.execute(employeeUseCases);
+        });
+    }
 }

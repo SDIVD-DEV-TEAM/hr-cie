@@ -127,27 +127,53 @@ public class EmployeeQuery {
         });
     }
 
-    /** Employes desactives (supprimes) : leur poste a ete libere au depart. */
+    /**
+     * Les comptes que la DRH doit rouvrir : les desactives (depart, poste
+     * libere) et les bloques apres cinq mots de passe faux.
+     *
+     * <p>Un compte bloque n'est pas un depart : il garde son poste et ses
+     * fiches. Il figure ici parce que c'est l'ecran ou la DRH traite les
+     * comptes fermes, mais {@code locked} le distingue et l'action attendue
+     * est un deblocage, pas une reactivation.</p>
+     */
     public List<DeactivatedEmployeeVm> deactivatedEmployees() {
-        return employeeJpaRepository.findAllByDeletedTrueOrderByLastnameAscFirstnameAsc().stream()
-                .map(employee -> {
-                    var previousJob = employeeDepartureJpaRepository
-                            .findFirstByEmployeeIdOrderByCreatedDesc(employee.getId())
-                            .flatMap(departure -> jobJpaRepository.findById(departure.getJobId()));
-                    boolean available = previousJob
-                            .map(job -> !job.isDeleted() && job.getEmployee() == null)
-                            .orElse(false);
-                    return new DeactivatedEmployeeVm(
-                            employee.getId(),
-                            employee.getLastname(),
-                            employee.getFirstname(),
-                            employee.getEmployeeNumber(),
-                            employee.getEmail(),
-                            new ProfileVm(employee.getProfile().getId(), employee.getProfile().getName()),
-                            previousJob.map(JobEntity::getTitle).orElse(null),
-                            available);
-                })
+        var desactives = employeeJpaRepository.findAllByDeletedTrueOrderByLastnameAscFirstnameAsc()
+                .stream()
+                .map(employee -> toDeactivatedVm(employee, false));
+        var bloques = employeeJpaRepository.findLockedUsers().stream()
+                .map(employee -> toDeactivatedVm(employee, true));
+        return Stream.concat(desactives, bloques)
+                .sorted(Comparator.comparing(DeactivatedEmployeeVm::lastname,
+                                Comparator.nullsLast(Comparator.naturalOrder()))
+                        .thenComparing(DeactivatedEmployeeVm::firstname,
+                                Comparator.nullsLast(Comparator.naturalOrder())))
                 .toList();
+    }
+
+    private DeactivatedEmployeeVm toDeactivatedVm(EmployeeEntity employee, boolean locked) {
+        // Pour un compte bloque, le poste qui compte est celui qu'il occupe
+        // encore ; pour un depart, celui qu'il a laisse.
+        var previousJob = employeeDepartureJpaRepository
+                .findFirstByEmployeeIdOrderByCreatedDesc(employee.getId())
+                .flatMap(departure -> jobJpaRepository.findById(departure.getJobId()));
+        boolean available = !locked && previousJob
+                .map(job -> !job.isDeleted() && job.getEmployee() == null)
+                .orElse(false);
+        String currentJob = locked
+                ? jobJpaRepository.findByEmployeeId(employee.getId())
+                        .map(JobEntity::getTitle).orElse(null)
+                : null;
+        return new DeactivatedEmployeeVm(
+                employee.getId(),
+                employee.getLastname(),
+                employee.getFirstname(),
+                employee.getEmployeeNumber(),
+                employee.getEmail(),
+                new ProfileVm(employee.getProfile().getId(), employee.getProfile().getName()),
+                locked ? null : previousJob.map(JobEntity::getTitle).orElse(null),
+                available,
+                locked,
+                currentJob);
     }
 
     /** Fiche de l'agent connecte : l'en-tete y relit son nom, que le jeton fige a la connexion. */

@@ -35,4 +35,7 @@ public interface EmployeeUseCases {
     Boolean deleteEmployee(DeleteEmployeeCommand command);
 
     Boolean reactivateEmployee(ReactivateUserCommand command);
+
+    /** Rouvre la connexion d'un compte bloque apres cinq mots de passe faux. */
+    Boolean unlockEmployee(UnlockUserCommand command);
 }

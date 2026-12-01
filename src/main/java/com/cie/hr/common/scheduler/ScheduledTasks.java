@@ -358,10 +358,15 @@ public class ScheduledTasks {
     }
 
     /**
-     * Scheduled task to manage user accounts:
-     * 1. Send credentials emails to users who haven't received them yet
-     * 2. Unlock blocked users
-     * Runs every 10 minutes
+     * Envoi des identifiants aux comptes qui ne les ont pas encore recus.
+     * Toutes les dix minutes.
+     *
+     * <p>Cette tache debloquait aussi, d'elle-meme, tous les comptes verrouilles
+     * apres cinq mots de passe faux. Le verrouillage ne tenait donc que dix
+     * minutes au plus, ce qui le privait de tout effet : il suffisait d'attendre
+     * le passage suivant pour reprendre les essais. Le deblocage est desormais
+     * une decision de la DRH, par
+     * {@code PATCH /api/employee/unlock-employee/{employeeId}}.</p>
      */
     @Scheduled(cron = "0 */10 * * * ?")
     public void scheduleTaskForUserAccountManagement() {
@@ -398,41 +403,14 @@ public class ScheduledTasks {
             LOGGER.info("No users without credentials email found");
         }
         
-        // Part 2: Unlock blocked users
+        // Les comptes verrouilles ne sont plus rouverts ici : seule la DRH les
+        // debloque. On se contente de les signaler, pour qu'on sache qu'ils
+        // attendent une intervention.
         List<EmployeeEntity> lockedUsers = employeeJpaRepository.findLockedUsers();
-        
         if (!lockedUsers.isEmpty()) {
-            LOGGER.info("Found {} locked users to unlock", lockedUsers.size());
-            int unlockedCount = 0;
-            
-            for (EmployeeEntity user : lockedUsers) {
-                try {
-                    // Clear the login attempt cache
-                    loginAttemptService.evictUserFromLoginAttemptCache(user.getEmail());
-                    
-                    // Unlock the user
-                    user.setIsNotLocked(true);
-                    user.setFailedAttempts(0);
-                    user.setLastFailedAttempt(null);
-                    employeeJpaRepository.save(user);
-                    
-                    unlockedCount++;
-                    LOGGER.info("Unlocked user: {} - {} ({})", 
-                        user.getEmployeeNumber(), 
-                        user.getFullName(), 
-                        user.getEmail());
-                        
-                } catch (Exception e) {
-                    LOGGER.error("Error unlocking user {}: {}", 
-                        user.getEmail(), e.getMessage(), e);
-                }
-            }
-            
-            LOGGER.info("User unlock completed: {} users unlocked", unlockedCount);
-        } else {
-            LOGGER.info("No locked users found");
+            LOGGER.info("{} compte(s) verrouille(s) en attente d'un deblocage par la DRH", lockedUsers.size());
         }
-        
+
         LOGGER.info("User Account Management scheduler completed");
     }
 

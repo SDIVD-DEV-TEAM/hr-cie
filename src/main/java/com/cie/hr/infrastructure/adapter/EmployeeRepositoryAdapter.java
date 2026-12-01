@@ -132,8 +132,15 @@ public class EmployeeRepositoryAdapter implements EmployeeRepositoryPort, UserDe
             LOGGER.error(NO_USER_FOUND_BY_USERNAME + "{}", username);
             throw new UsernameNotFoundException(NO_USER_FOUND_BY_USERNAME + username);
         } else {
-            if (loginAttemptPort.isBlocked(username)) {
-                HttpResponse httpResponse = new HttpResponse(UNAUTHORIZED.value(), UNAUTHORIZED, UNAUTHORIZED.getReasonPhrase().toUpperCase(), "Votre compte est bloqué. Merci de réessayer plus tard");
+            // Le compteur en memoire ne dit que les echecs recents : il s'efface
+            // au bout de quatre heures, et le redemarrage du serveur le perd.
+            // Le drapeau en base, lui, tient jusqu'au deblocage par la DRH. Sans
+            // le lire ici, un compte verrouille depuis la veille recevait
+            // « Login ou mot de passe incorrect » : l'agent cherchait une faute
+            // de frappe au lieu d'appeler la DRH.
+            boolean verrouilleEnBase = Boolean.FALSE.equals(employeeEntity.get().getIsNotLocked());
+            if (loginAttemptPort.isBlocked(username) || verrouilleEnBase) {
+                HttpResponse httpResponse = new HttpResponse(UNAUTHORIZED.value(), UNAUTHORIZED, UNAUTHORIZED.getReasonPhrase().toUpperCase(), "Votre compte est bloqué. Contactez les Ressources Humaines pour le faire rouvrir.");
                 response.setContentType(APPLICATION_JSON_VALUE);
                 response.setStatus(UNAUTHORIZED.value());
                 OutputStream outputStream;

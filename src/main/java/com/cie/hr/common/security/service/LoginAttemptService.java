@@ -72,4 +72,16 @@ public class LoginAttemptService implements LoginAttemptChecker {
             return false;
         }
     }
+
+    @Override
+    public int remainingAttempts(String username) {
+        try {
+            return Math.max(0, MAXIMUM_NUMBER_OF_ATTEMPTS - loginAttemptCache.get(username));
+        } catch (final ExecutionException e) {
+            LOGGER.error("Error while reading remaining attempts", e);
+            // En cas de doute, annoncer le maximum : un decompte faux inquiete
+            // l'agent pour rien, ou le rassure a tort.
+            return MAXIMUM_NUMBER_OF_ATTEMPTS;
+        }
+    }
 }
